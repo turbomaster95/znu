@@ -279,3 +279,6 @@ Znu's mascot, Nori, was initially designed by [NekoMimiOfficial](https://github.
 ## Used Languages
 
 ![Languages Stat](./Documentation/stats/stats.png)
+
+
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/turbomaster95/znu)
