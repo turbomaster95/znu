@@ -284,7 +284,7 @@ KBUILD_CFLAGS   := -Wall -Wno-unused-function -Wno-undef -Wno-array-compare -Wno
 
 KBUILD_CFLAGS += $(ARCH_CFLAGS)
 
-KBUILD_CXXFLAGS := $(KBUILD_CFLAGS) -fno-exceptions \
+KBUILD_CXXFLAGS := $(KBUILD_CFLAGS) -fno-exceptions -fno-sanitize=vptr \
                    -fno-use-cxa-atexit -fno-threadsafe-statics -nostdinc++ \
                    -fno-unwind-tables -fno-asynchronous-unwind-tables
 

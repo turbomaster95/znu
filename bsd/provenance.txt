@@ -70,3 +70,12 @@ bsd/include/sys/systm.h | sys/sys/systm.h | 02172b2d | 2026-11-28 |
 arch/arm64/bsd/include/machine/endian.h | sys/arch/aarch64/include/endian.h | 02172b2d | 2026-11-28 | 
 arch/x86/bsd/include/machine/endian.h | sys/arch/amd64/include/endian.h | 02172b2d | 2026-11-28 | 
 bsd/include/sys/device_if.h | sys/sys/device_if.h | 02172b2d | 2026-11-28 | 
+bsd/lib/libkern/libkern.h | sys/lib/libkern/libkern.h | 02172b2d | 2026-11-28 | 
+bsd/include/sys/container_of.h | sys/sys/container_of.h | 02172b2d | 2026-11-28 | 
+bsd/lib/libkern/strlist.h | sys/lib/libkern/strlist.h | 02172b2d | 2026-11-28 | 
+bsd/include/sys/syslimits.h | sys/sys/syslimits.h | 1aa3622 | 2026-12-02 | 
+bsd/include/sys/time.h | sys/sys/time.h | f572d4a | 2026-12-02 | 
+bsd/include/sys/timevar.h | sys/sys/timevar.h | 9c4a880 | 2026-12-02 | 
+bsd/include/sys/timespec.h | sys/sys/timespec.h | eb2cf70 | 2026-12-02 | 
+bsd/include/sys/timearith.h | sys/sys/timearith.h | 9c4a880 | 2026-12-02 | 
+

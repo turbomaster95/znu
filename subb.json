@@ -50,10 +50,10 @@
             "branch": "main",
             "hash": "93f6a3eedeaeba594cd6b8831222e1e036823142"
         },
-        "drivers/external/znet": {
-            "url": "https://github.com/turbomaster95/znet",
-            "branch": "main",
-            "hash": "f89a9bc4faa8fd9d9e10e6f568df60cd0e39f526"
+        "drivers/external/lwip": {
+            "url": "https://github.com/lwip-tcpip/lwip",
+            "branch": "master",
+            "hash": "a33328d0ee94ad4d4656dcf80cc60b83cba941e2"
         }
     }
 }
