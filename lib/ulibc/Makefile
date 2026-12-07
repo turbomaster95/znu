@@ -1,5 +1,5 @@
 KBUILD_CPPFLAGS := -I$(src)/include -I$(src)/third-party/zline/
-KBUILD_CFLAGS := -Wno-builtin -Wno-unknown-warning-option
+KBUILD_CFLAGS := -Wno-builtin -Wno-unknown-warning-option $(ARCH_CFLAGS) -msse -msse2
 CFLAGS_KERNEL :=
 LINUXINCLUDE := -I$(src)/include $(LINUXINCLUDE)
 

@@ -227,13 +227,16 @@ BISON		= bison
 FLEX		= flex
 
 ARCH		?= x86
-ARCH_CFLAGS  ?= 
+ARCH_CFLAGS     ?= 
+ARCH_LDFLAGS     ?= 
 
 ifeq ($(CONFIG_CLANG), y)
 ifeq ($(ARCH),arm64)
     ARCH_CFLAGS += --target=aarch64-elf
+    ARCH_LDFLAGS += -m aarch64elf
 else ifeq ($(ARCH),x86)
     ARCH_CFLAGS += --target=x86_64-elf
+    ARCH_LDFLAGS += -m elf_x86_64
 endif   
 endif
 ARCH_CFLAGS  += -I$(srctree)/arch/$(ARCH)/include
@@ -289,9 +292,9 @@ KBUILD_CXXFLAGS := $(KBUILD_CFLAGS) -fno-exceptions -fno-sanitize=vptr \
                    -fno-unwind-tables -fno-asynchronous-unwind-tables
 
 LDFLAGS += -nostdlib
-LDFLAGS += -z max-page-size=0x1000
+LDFLAGS += -z max-page-size=0x1000 $(ARCH_LDFLAGS)
 
-KBUILD_LDFLAGS += -z max-page-size=0x1000 -Wl,--no-relax -Wl,--emit-relocs
+KBUILD_LDFLAGS += -z max-page-size=0x1000 -Wl,--no-relax -Wl,--emit-relocs $(ARCH_LDFLAGS)
 
 KBUILD_AFLAGS_KERNEL :=
 KBUILD_CFLAGS_KERNEL := -fno-stack-protector -fno-delete-null-pointer-checks -fno-strict-aliasing -fno-omit-frame-pointer
@@ -476,8 +479,8 @@ quiet_cmd_$(TARGET)_a = KRNLA   $@
       $($(TARGET)-libs) $($(TARGET)-objs) $(LEGAL_OBJS)
 
 quiet_cmd_$(TARGET) = KRNLD   $@
-      cmd_$(TARGET) = $(CC) -ffreestanding -nostdlib -fno-pie -Wl,-no-pie $(KBUILD_LDFLAGS) -o $@ \
-      -Wl,--whole-archive $(TARGET).a -Wl,--no-whole-archive -T $(LINKER_SCRIPT)
+      cmd_$(TARGET) = $(LD) -nostdlib -no-pie -z max-page-size=0x1000 --no-relax -o $@ \
+      --whole-archive $(TARGET).a --no-whole-archive -T $(LINKER_SCRIPT)
 
 quiet_cmd_syms = SYMS    $@
       cmd_syms = $(srctree)/scripts/gensyms $(TARGET) $(srctree) $(OBJCOPY) $(TARGET) $(AWK)

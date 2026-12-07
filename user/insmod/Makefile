@@ -10,11 +10,11 @@ KBUILD_CPPFLAGS += -Wno-undef -Wa,--noexecstack
 always-y += $(BINNAME).elf
 
 quiet_cmd_znu_ld = LD      $@
-      cmd_znu_ld = $(CC) -static -nostdlib -Wl,-z,noexecstack -T $(srctree)/init/linker.ld \
+      cmd_znu_ld = $(LD) -static -nostdlib -z noexecstack -T $(srctree)/init/linker.ld \
 	    $(srctree)/lib/build-musl/sysr/usr/lib/crt1.o \
 	    $(srctree)/lib/build-musl/sysr/usr/lib/crti.o \
 	    $(obj)/main.o \
-	    -L$(dir $(shell $(CC) -print-libgcc-file-name)) -lgcc \
+	    -L$(dir $(shell $(LD) -print-libgcc-file-name)) -lgcc \
 	    -Wl,--start-group \
 	    $(srctree)/lib/build-musl/sysr/usr/lib/libc.a \
 	    -Wl,--end-group \

@@ -18,8 +18,13 @@ if [ -f "$CONF" ]; then
     CROSS_COMPILE=$(grep "CONFIG_CROSS_COMPILE=" "$CONF" | cut -d'=' -f2 | tr -d '"')
 fi
 
-CC="${CROSS_COMPILE}gcc"
-LD="${CROSS_COMPILE}ld"
+if grep -q '^CONFIG_CLANG=y' "$CONF" 2>/dev/null; then
+    CC="clang"
+    LD="ld.lld"
+else
+    CC="${CROSS_COMPILE}gcc"
+    LD="${CROSS_COMPILE}ld"
+fi
 
 if [ -z "$(command -v "$CC")" ]; then
     echo "Error: Compiler '$CC' not found in PATH."
@@ -37,7 +42,7 @@ cat << 'EOF' > "$TMP_C"
 void _start(void) {}
 EOF
 
-if ! $CC -c "$TMP_C" -o "$TMP_O" -ffreestanding -nostdinc >/dev/null 2>&1; then
+if ! $CC -c "$TMP_C" -o "$TMP_O" -ffreestanding -nostdinc $ARCHFLAGS >/dev/null 2>&1; then
     echo "  ERROR: Compiler $CC failed x86_64 check."
     rm -f "$TMP_C" "$TMP_O"
     exit 1

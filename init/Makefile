@@ -8,10 +8,10 @@ ULIBC_LIB := $(srctree)/lib/ulibc/built-in.a
 always-y += init.elf
 
 quiet_cmd_znu_ld = LD      $@
-      cmd_znu_ld = $(CC) $(USER_CFLAGS) -static -nostdlib \
-                     -Wl,-z,noexecstack -Wl,--no-warn-rwx-segments \
-                     -T $(srctree)/init/linker.ld \
-                     -Wl,--start-group $< $(ULIBC_LIB) -Wl,--end-group \
+      cmd_znu_ld = $(LD) $(USER_CFLAGS) $(ARCH_LDFLAGS) -static -nostdlib \
+                     -z noexecstack \
+                     -T $(srctree)/init/linker.ld $(obj-y) \
+                     --start-group $(ULIBC_LIB) --end-group \
                      -o $@
 
 $(obj)/init.elf: $(addprefix $(obj)/,$(obj-y)) $(ULIBC_LIB) FORCE

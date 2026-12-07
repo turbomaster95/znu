@@ -17,6 +17,7 @@ typedef uint32_t mode_t;  // File mode (permissions)
 typedef uint32_t uid_t;   // User ID
 typedef uint32_t gid_t;   // Group ID
 typedef int64_t  off_t;   // File offset
+typedef off_t off64_t;
 
 typedef uint64_t sigset_t;
 
