@@ -4,9 +4,10 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <page.h>
+#include <sync.h>
 
 /* vfs extended (VFSe) to make linux programs think they are on linux */
- 
+
 vfse_process_t* vfse_current = NULL;
 
 static vfse_file_t* vfse_alloc_file(void) {
@@ -17,10 +18,28 @@ static vfse_file_t* vfse_alloc_file(void) {
 
 static void vfse_free_file(vfse_file_t* f) {
     if (!f) return;
+
     if (f->pipe) {
-        if (f->pipe->buffer) kfree(f->pipe->buffer);
-        kfree(f->pipe);
+        struct vfse_pipe* p = f->pipe;
+
+        /* Mark this end closed */
+        if (f->flags == VFSE_O_RDONLY)
+            p->read_closed = true;
+        else
+            p->write_closed = true;
+
+        /* Wake the other side so it sees EOF / EPIPE */
+        semaphore_signal(&p->data_sem);
+        semaphore_signal(&p->space_sem);
+
+        // Free the ring only when BOTH ends are gone.
+        // The second close will see the other flag already set.
+        if (p->read_closed && p->write_closed) {
+            if (p->buffer) kfree(p->buffer);
+            kfree(p);
+        }
     }
+
     kfree(f);
 }
 
@@ -174,19 +193,28 @@ ssize_t vfse_read(int fd, void* buf, size_t count) {
     if (!buf) return -1;
 
     if (file->pipe) {
-        if (file->pipe->read_closed) return 0;
+        struct vfse_pipe* p = file->pipe;
+        if (p->read_closed) return 0;
+
+        /* Block until data is available or writer closes */
+        semaphore_wait(&p->data_sem);
+
+        /* EOF: writer closed and ring is empty */
+        if (p->write_closed && p->read_pos == p->write_pos)
+            return 0;
+
         size_t n = 0;
-        while (n < count && file->pipe->read_pos != file->pipe->write_pos) {
-            ((uint8_t*)buf)[n++] = file->pipe->buffer[file->pipe->read_pos++];
-            if (file->pipe->read_pos >= file->pipe->size)
-                file->pipe->read_pos = 0;
+        while (n < count && p->read_pos != p->write_pos) {
+            ((uint8_t*)buf)[n++] = p->buffer[p->read_pos++];
+            if (p->read_pos >= p->size)
+                p->read_pos = 0;
         }
+        semaphore_signal(&p->space_sem);  /* wake blocked writer */
         return (ssize_t)n;
     }
 
-    if (!file->node || !file->node->ops || !file->node->ops->read) {
+    if (!file->node || !file->node->ops || !file->node->ops->read)
         return -1;
-    }
 
     int ret = file->node->ops->read(file->node, buf, count, file->pos);
     if (ret > 0) file->pos += ret;
@@ -199,24 +227,31 @@ ssize_t vfse_write(int fd, const void* buf, size_t count) {
     if (!buf) return -1;
 
     if (file->pipe) {
-        if (file->pipe->write_closed) return -1;
+        struct vfse_pipe* p = file->pipe;
+        if (p->write_closed) return -1;
+
+        // Block until space is available or reader closes
+        semaphore_wait(&p->space_sem);
+
+        // EPIPE: reader closed
+        if (p->read_closed) return -1;
+
         size_t n = 0;
         while (n < count) {
-            size_t next = (file->pipe->write_pos + 1) % file->pipe->size;
-            if (next == file->pipe->read_pos) break;
-            file->pipe->buffer[file->pipe->write_pos] = ((uint8_t*)buf)[n++];
-            file->pipe->write_pos = next;
+            size_t next = (p->write_pos + 1) % p->size;
+            if (next == p->read_pos) break;  // ring full
+            p->buffer[p->write_pos] = ((uint8_t*)buf)[n++];
+            p->write_pos = next;
         }
+        semaphore_signal(&p->data_sem);  // wake blocked reader
         return (ssize_t)n;
     }
 
-    if (!file->node || !file->node->ops || !file->node->ops->write) {
+    if (!file->node || !file->node->ops || !file->node->ops->write)
         return -1;
-    }
 
-    if (!(file->flags & VFSE_O_WRONLY) && !(file->flags & VFSE_O_RDWR)) {
+    if (!(file->flags & VFSE_O_WRONLY) && !(file->flags & VFSE_O_RDWR))
         return -1;
-    }
 
     int ret = file->node->ops->write(file->node, buf, count, file->pos);
     if (ret > 0) {
@@ -505,6 +540,9 @@ int vfse_pipe(int pipefd[2]) {
     p->write_pos = 0;
     p->read_closed = false;
     p->write_closed = false;
+
+    semaphore_init(&p->data_sem, 0);  // no data yet
+    semaphore_init(&p->space_sem, 1); // space available (non-empty ring)
 
     vfse_file_t* reader = vfse_alloc_file();
     vfse_file_t* writer = vfse_alloc_file();

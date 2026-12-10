@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <sys/types.h>
+#include <sync.h>
 
 struct vfse_stat {
     uint32_t st_dev;
@@ -79,6 +80,8 @@ struct vfse_pipe {
     size_t write_pos;
     bool read_closed;
     bool write_closed;
+    semaphore_t data_sem;    // count = 1 when data is available
+    semaphore_t space_sem;   // count = 1 when space is available
 };
 
 typedef struct vfse_file {
