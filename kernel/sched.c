@@ -371,6 +371,7 @@ registers_t* process_scheduler(registers_t* regs) {
 
     update_kernel_stack(next);
 
+
     __asm__ volatile("fxrstor %0" : : "m"(next->sse_state));
 
     // p_trace("sched", "switch %llu -> %llu", old_process ? old_process->pid : 0, next->pid);

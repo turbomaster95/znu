@@ -442,13 +442,13 @@ int sys_spawn(const char* path, char** argv, char** envp) {
     /* Sniff magic, not extension: .jo goes to the jell-o loader, ELF as before */
     process_t* proc = create_process_from_image(elf_data, node->size, k_argv, k_envp);
  
-    if (node->is_mountpoint && elf_data) {
-        kfree(elf_data);
-    }
-    
+    /* Free the image buffer exactly once, and only if we allocated it
+     * (the RAM-pointer path points into the initramfs/driver buffer). The
+     * old code could kfree twice (is_mountpoint && allocated_elf). */
     if (allocated_elf && elf_data) {
         kfree(elf_data);
     }
+
 
     if (k_argv) {
 //        for (int j = 0; k_argv[j]; j++) kfree(k_argv[j]);

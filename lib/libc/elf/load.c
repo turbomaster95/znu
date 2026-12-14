@@ -62,7 +62,31 @@ static void hhdm_copy_to_user(uint64_t *pml4, uintptr_t uva,
     }
 }
 
-/* Allocate and map a contiguous range of user virtual pages. */
+/* Pointer to the PTE for va in pml4 (via HHDM), or NULL if any level is
+ * not present. */
+static uint64_t *pte_ptr_for(uint64_t *pml4, uintptr_t va)
+{
+    uint64_t e4 = pml4[(va >> 39) & 0x1FF];
+    if (!(e4 & PTE_PRESENT)) return NULL;
+    uint64_t *pdpt = (uint64_t *)((e4 & ~0xFFFULL) + hhdm_offset);
+    uint64_t e3 = pdpt[(va >> 30) & 0x1FF];
+    if (!(e3 & PTE_PRESENT) || (e3 & (1ULL << 7))) return NULL; /* absent or huge */
+    uint64_t *pd = (uint64_t *)((e3 & ~0xFFFULL) + hhdm_offset);
+    uint64_t e2 = pd[(va >> 21) & 0x1FF];
+    if (!(e2 & PTE_PRESENT) || (e2 & (1ULL << 7))) return NULL;
+    uint64_t *pt = (uint64_t *)((e2 & ~0xFFFULL) + hhdm_offset);
+    return &pt[(va >> 12) & 0x1FF];
+}
+
+/* Allocate and map a contiguous range of user virtual pages.
+ *
+ * Adjacent ELF segments routinely share a page (e.g. a read-only segment
+ * ending mid-page and the RX segment holding _start beginning on that same
+ * page). For an already-mapped page the new segment's permissions must be
+ * MERGED into the existing PTE instead of ignored: union the RW/user bits,
+ * and an executable segment (no PTE_NX in its flags) clears NX so code on
+ * the shared page can be fetched. Ignoring it left _start sitting on an
+ * NX page mapped by the preceding data segment. */
 static void map_user_range(uint64_t *pml4, uintptr_t start, uintptr_t end,
                             uint64_t pte_flags)
 {
@@ -72,6 +96,14 @@ static void map_user_range(uint64_t *pml4, uintptr_t start, uintptr_t end,
         if (vmm_virt_to_phys(pml4, page) == 0) {
             void *phys = palloc_zero();
             map_page(pml4, page, (uintptr_t)phys, pte_flags);
+        } else {
+            uint64_t *pte = pte_ptr_for(pml4, page);
+            if (pte && (*pte & PTE_PRESENT)) {
+                uint64_t merged = *pte;
+                merged |= (pte_flags & (PTE_PRESENT | PTE_WRITABLE | PTE_USER));
+                if (!(pte_flags & PTE_NX)) merged &= ~PTE_NX;
+                *pte = merged;
+            }
         }
     }
 }
@@ -716,6 +748,7 @@ process_t *create_process_from_elf(uint8_t *elf_data, char **argv, char **envp)
 
     /* TLS %fs base is written to MSR when the process first runs.
      * Store it so the context switcher can do: wrmsrl(MSR_FS_BASED, proc->tls_base) */
+
 
     return proc;
 }

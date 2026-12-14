@@ -37,7 +37,11 @@ void map_page(uint64_t* pml4, uint64_t virt, uint64_t phys, uint64_t flags) {
 
     // 4. PT -> Physical Page
     uint64_t final_flags = flags;
-    if (nx_supported) {
+    /* PTE_NX is a reserved bit when EFER.NXE is clear (NX unsupported), so
+     * it must be stripped then; when NX is supported the caller's NX
+     * request must be honored. (This was inverted: NX was stripped exactly
+     * when supported, silently making every page executable.) */
+    if (!nx_supported) {
         final_flags &= ~PTE_NX;
     }
 
@@ -67,9 +71,9 @@ void map_page_huge(uint64_t* pml4, uint64_t virt, uint64_t phys, uint64_t flags)
     }
     uint64_t* pd = (uint64_t*)((pdp[pdp_idx] & ~0xFFF) + hhdm_offset);
 
-    // Configure flags
+    // Configure flags (same NX rule as map_page: strip only when unsupported)
     uint64_t final_flags = flags;
-    if (nx_supported) {
+    if (!nx_supported) {
         final_flags &= ~PTE_NX;
     }
 
