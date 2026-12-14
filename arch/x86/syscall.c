@@ -439,7 +439,8 @@ int sys_spawn(const char* path, char** argv, char** envp) {
        elf_data = (uint8_t*)node->data;
     }
  
-    process_t* proc = create_process_from_elf(elf_data, k_argv, k_envp);
+    /* Sniff magic, not extension: .jo goes to the jell-o loader, ELF as before */
+    process_t* proc = create_process_from_image(elf_data, node->size, k_argv, k_envp);
  
     if (node->is_mountpoint && elf_data) {
         kfree(elf_data);
@@ -610,10 +611,10 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
         clac();
     }
 
-    // --- Replace the process image ---
-    extern int replace_process_with_elf(process_t* proc, uint8_t* elf_data,
-                                        char** argv, char** envp, registers_t* regs);
-    int result = replace_process_with_elf(current_process, elf_buffer, k_argv, k_envp, regs);
+    // --- Replace the process image (sniff magic: .jo vs ELF) ---
+    extern int replace_process_with_image(process_t* proc, const uint8_t* data, uint64_t size,
+                                          char** argv, char** envp, registers_t* regs);
+    int result = replace_process_with_image(current_process, elf_buffer, node->size, k_argv, k_envp, regs);
 
     kfree(elf_buffer);
     if (result < 0) return result;

@@ -54,6 +54,11 @@
             "url": "https://github.com/lwip-tcpip/lwip",
             "branch": "master",
             "hash": "a33328d0ee94ad4d4656dcf80cc60b83cba941e2"
+        },
+        "include/cxx": {
+            "url": "https://github.com/osdev0/freestanding-cxx-hdrs",
+            "branch": "trunk",
+            "hash": "294ab4afdcdae11093f3aa4c7317ff93a0766c6d"
         }
     }
 }

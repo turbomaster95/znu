@@ -1,3 +1,0 @@
-name = GNU patch
-finalname = znpatch
-depends = gmake, binutils-mini

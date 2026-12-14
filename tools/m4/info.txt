@@ -1,3 +1,0 @@
-name = GNU m4
-finalname = znm4
-depends = gmake

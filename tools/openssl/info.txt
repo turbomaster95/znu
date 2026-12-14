@@ -1,3 +1,0 @@
-name = OpenSSL Crypto Suite
-finalname = znopenssl
-depends = gmake

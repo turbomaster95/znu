@@ -168,7 +168,8 @@ void kmain(void) {
     
     const char* init_argv[] = {"/bin/init", NULL};
     const char* init_envp[] = {"PATH=/bin", "TERM=linux", "HOME=/", NULL};
-    process_t* init_proc = create_process_from_elf((uint8_t*)init_node->data, (char**)init_argv, (char**)init_envp);
+    /* /bin/init may be a .jo (jell-o) or ELF image: sniff the magic */
+    process_t* init_proc = create_process_from_image((uint8_t*)init_node->data, init_node->size, (char**)init_argv, (char**)init_envp);
     
     add_process(init_proc);
     init_proc->state = TASK_RUNNING;

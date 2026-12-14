@@ -1,5 +1,5 @@
-#include <cxx/basic>
-#include <cxx/typeinfo>
+#include <basic>
+#include <typeinfo>
 
 __BEGIN_DECLS
 #include <stddef.h>

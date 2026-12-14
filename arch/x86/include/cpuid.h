@@ -382,7 +382,7 @@ static inline void __cpuid_get_brand(char *buf) {
 }
 
 static inline uintptr_t cpu_has(cpu_has_query_t query) {
-    static __thread char __str_buf[64];
+    static char __str_buf[64]; /* kernel scratch buffer (NOT __thread: that emits STT_TLS symbols the kernel link rejects) */
 
     switch (query) {
         /* Leaf 0x01 EDX */

@@ -62,7 +62,7 @@ ifeq ("$(origin W)", "command line")
 endif
 
 # Cancel implicit rules on top Makefile
-$(CURDIR)/ZNUmakefile ZNUmakefile: ;
+$(CURDIR)/Makefile Makefile: ;
 
 ifneq ($(KBUILD_OUTPUT),)
 # Invoke a second make in the output directory, passing relevant variables
@@ -74,13 +74,13 @@ $(if $(KBUILD_OUTPUT),, \
 
 PHONY += $(MAKECMDGOALS) sub-make
 
-$(filter-out _all sub-make $(CURDIR)/ZNUmakefile, $(MAKECMDGOALS)) _all: sub-make
+$(filter-out _all sub-make $(CURDIR)/Makefile, $(MAKECMDGOALS)) _all: sub-make
 	$(Q)@:
 
 sub-make: FORCE
 	$(if $(KBUILD_VERBOSE:1=),@)$(MAKE) -C $(KBUILD_OUTPUT) \
 	KBUILD_SRC=$(CURDIR) \
-	-f $(CURDIR)/ZNUmakefile \
+	-f $(CURDIR)/Makefile \
 	$(filter-out _all sub-make,$(MAKECMDGOALS))
 
 # Leave processing to above invocation of make
@@ -265,10 +265,6 @@ endif
 
 AFLAGS_KERNEL	=
 
-ifndef INREPO
-$(error Please build using build.sh!)
-endif
-
 # Use LINUXINCLUDE when you must reference the include/ directory.
 # Needed to be compatible with the O= option
 LINUXINCLUDE    := -Iinclude -DLOG_LEVEL=$(CONFIG_DEFAULT_LOGLEVEL) \
@@ -287,7 +283,7 @@ KBUILD_CFLAGS   := -Wall -Wno-unused-function -Wno-undef -Wno-array-compare -Wno
 
 KBUILD_CFLAGS += $(ARCH_CFLAGS)
 
-KBUILD_CXXFLAGS := $(KBUILD_CFLAGS) -fno-exceptions -fno-sanitize=vptr \
+KBUILD_CXXFLAGS := $(KBUILD_CFLAGS) -fno-exceptions -fno-sanitize=vptr -I$(srctree)/include/cxx/include \
                    -fno-use-cxa-atexit -fno-threadsafe-statics -nostdinc++ \
                    -fno-unwind-tables -fno-asynchronous-unwind-tables
 
@@ -432,7 +428,7 @@ $(KCONFIG_CONFIG) include/config/auto.conf.cmd: ;
 # if auto.conf.cmd is missing then we are probably in a cleaned tree so
 # we execute the config step to be sure to catch updated Kconfig files
 include/config/%.conf: $(KCONFIG_CONFIG) include/config/auto.conf.cmd
-	$(Q)$(MAKE) -f $(srctree)/ZNUmakefile silentoldconfig
+	$(Q)$(MAKE) -f $(srctree)/Makefile silentoldconfig
 
 
 else

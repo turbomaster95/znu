@@ -12,6 +12,17 @@ extern "C" {
 void load_elf(uint8_t* elf_data);
 uint64_t* vmm_create_user_pml4(void);
 process_t* create_process_from_elf(uint8_t* elf_data, char** argv, char** envp);
+int process_populate_from_elf(process_t* proc, uint8_t* elf_data, char** argv, char** envp);
+
+/* jell-o (.jo) loader, lib/libc/elf/load.c */
+int image_is_jo(const void* data, uint64_t size); /* exposed wrapper around jo_is_image() */
+int process_populate_from_jo(process_t* proc, const uint8_t* data, uint64_t size, char** argv, char** envp);
+process_t* create_process_from_jo(const uint8_t* data, uint64_t size, char** argv, char** envp);
+int replace_process_with_jo(process_t* proc, const uint8_t* data, uint64_t size, char** argv, char** envp, registers_t* regs);
+
+/* Magic-sniffing dispatchers: .jo -> jell-o loader, anything else -> ELF */
+process_t* create_process_from_image(const uint8_t* data, uint64_t size, char** argv, char** envp);
+int replace_process_with_image(process_t* proc, const uint8_t* data, uint64_t size, char** argv, char** envp, registers_t* regs);
 
 typedef uint16_t Elf32_Half;
 typedef uint16_t Elf64_Half;

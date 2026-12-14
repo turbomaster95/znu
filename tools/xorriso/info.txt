@@ -1,3 +1,0 @@
-name = GNU xorriso, RockRidge filesystem manipulator
-finalname = znxorriso
-depends = gmake

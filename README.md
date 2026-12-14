@@ -181,7 +181,6 @@ Znu has a Linux-kernel-inspired build organization:
 
 - top-level `Kconfig`
 - top-level `Kbuild`
-- `ZNUmakefile`
 - per-subsystem Makefiles
 - generated configuration headers
 - `menuconfig`/configuration targets through the in-tree Kconfig machinery

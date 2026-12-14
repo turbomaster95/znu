@@ -1,3 +1,0 @@
-name = GNU Bison
-finalname = znbison
-depends = gmake, m4, flex

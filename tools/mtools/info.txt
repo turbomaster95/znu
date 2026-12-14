@@ -1,3 +1,0 @@
-name = Mtools
-finalname = znmformat
-depends = gmake, patch

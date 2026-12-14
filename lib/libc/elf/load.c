@@ -1,4 +1,5 @@
 #include <elf.h>
+#include <jo.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -449,20 +450,26 @@ static int elf_load_segments(process_t *proc,
 #define USER_STACK_BASE  0x00007ffff0000000ULL
 #define STACK_PAGES      16          /* 64 KiB */
 
-static uintptr_t alloc_user_stack(uint64_t *pml4, int stack_exec)
+static uintptr_t alloc_user_stack_sized(uint64_t *pml4, int stack_exec, int pages)
 {
     uint64_t pte = PTE_PRESENT | PTE_WRITABLE | PTE_USER;
 
     if (nx_supported) {
        if (!stack_exec) pte |= PTE_NX;
     }
+    if (pages < 1) pages = 1;
 
-    for (int i = 0; i < STACK_PAGES; i++) {
+    for (int i = 0; i < pages; i++) {
         void *phys = palloc_zero();
         map_page(pml4, USER_STACK_BASE + (uintptr_t)i * 0x1000,
                  (uintptr_t)phys, pte);
     }
-    return USER_STACK_BASE + (uintptr_t)STACK_PAGES * 0x1000;
+    return USER_STACK_BASE + (uintptr_t)pages * 0x1000;
+}
+
+static uintptr_t alloc_user_stack(uint64_t *pml4, int stack_exec)
+{
+    return alloc_user_stack_sized(pml4, stack_exec, STACK_PAGES);
 }
 
 static void init_regs(process_t *proc, uintptr_t entry, uintptr_t stack_top) {
@@ -554,6 +561,91 @@ int process_populate_from_elf(process_t *proc, uint8_t *elf_data, char **argv, c
     return 0;
 }
 
+/* ---- jell-o (.jo): flat, position-fixed image (see include/jo.h) ------
+ * The whole mem_size range is mapped RWX in one go (a flat image has no
+ * per-segment permissions; bss past image_size stays zero). The stack is
+ * NX unless JO_F_NX_STACK is set. Stack layout (argc/argv/envp/auxv) is
+ * identical to ELF, so elf_build_stack is reused with a synthetic header:
+ * e_entry = load_vaddr + entry_off, e_phnum/e_phentsize = 0 (no phdrs). */
+
+int image_is_jo(const void *data, uint64_t size)
+{
+    return jo_is_image(data, size);
+}
+
+static int jo_load_image(process_t *proc, const uint8_t *data, const jo_header_t *hdr)
+{
+    uint64_t pte_flags = PTE_PRESENT | PTE_WRITABLE | PTE_USER; /* RWX: flat image */
+    map_user_range(proc->pml4, (uintptr_t)hdr->load_vaddr,
+                   (uintptr_t)(hdr->load_vaddr + hdr->mem_size), pte_flags);
+    if (hdr->image_size > 0)
+        hhdm_copy_to_user(proc->pml4, (uintptr_t)hdr->load_vaddr,
+                          data + sizeof(jo_header_t), (size_t)hdr->image_size);
+    return 0;
+}
+
+static int jo_stack_pages(const jo_header_t *hdr)
+{
+    uint64_t bytes = hdr->stack_size ? hdr->stack_size : (uint64_t)STACK_PAGES * 0x1000;
+    uint64_t pages = (bytes + 0xFFFULL) / 0x1000ULL;
+    if (pages < 4) pages = 4;
+    if (pages > 4096) pages = 4096;   /* 16 MiB cap; jo_validate already checks */
+    return (int)pages;
+}
+
+/* Expects: proc->kstack_top to be initialized (same contract as ELF populate).
+ * Returns: 0 on success, -1 on error. */
+int process_populate_from_jo(process_t *proc, const uint8_t *data, uint64_t size, char **argv, char **envp)
+{
+    const jo_header_t *hdr = (const jo_header_t *)data;
+    if (jo_validate(hdr, size) < 0) { p_error("jo", "Bad jell-o header"); return -1; }
+
+    uint64_t *pml4 = vmm_create_user_pml4();
+    if (!pml4) return -1;
+
+    /* Build into a staging descriptor sharing the same pml4 (as ELF does). */
+    process_t staging;
+    memset(&staging, 0, sizeof(staging));
+    staging.pml4 = pml4;
+
+    if (jo_load_image(&staging, data, hdr) < 0) return -1;
+
+    int stack_exec = !!(hdr->flags & JO_F_NX_STACK); /* unset (default) = NX stack */
+    uintptr_t stack_top = alloc_user_stack_sized(pml4, stack_exec, jo_stack_pages(hdr));
+    if (!stack_top) return -1;
+
+    int argc = 0; if (argv) while (argv[argc]) argc++;
+    int envc = 0; if (envp) while (envp[envc]) envc++;
+    const char *execfn = (argc > 0) ? argv[0] : NULL;
+
+    Elf64_Ehdr fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.e_entry     = hdr->load_vaddr + hdr->entry_off;
+    fake.e_phoff     = 0;
+    fake.e_phentsize = 0;
+    fake.e_phnum     = 0;
+
+    uintptr_t new_rsp = elf_build_stack(&staging, stack_top, argv, argc, envp, envc,
+                                        &fake, (uintptr_t)hdr->load_vaddr, 0, 0, execfn);
+    if (!new_rsp) return -1;
+
+    uint64_t *old_pml4 = proc->pml4;
+    proc->pml4        = pml4;
+    proc->entry       = (uintptr_t)fake.e_entry;
+    proc->stack_top   = new_rsp;
+    proc->stack_min   = USER_STACK_BASE;
+    proc->brk_start   = (uintptr_t)((hdr->load_vaddr + hdr->mem_size + 0xFFFULL) & ~0xFFFULL);
+    proc->brk         = proc->brk_start;
+    proc->tls_base    = 0;
+    proc->tls_size    = 0;
+    proc->exec_flags  = hdr->flags;
+    (void)old_pml4;  /* caller owns freeing the old address space (replace path) */
+
+    init_regs(proc, proc->entry, proc->stack_top);
+    init_fpu(proc);
+    return 0;
+}
+
 uint64_t next_pid = 1;
 
 process_t *create_process_from_elf(uint8_t *elf_data, char **argv, char **envp)
@@ -628,7 +720,69 @@ process_t *create_process_from_elf(uint8_t *elf_data, char **argv, char **envp)
     return proc;
 }
 
-int replace_process_with_elf(process_t *proc, uint8_t *elf_data, char **argv, char **envp, registers_t *regs)
+static void jo_init_stdio(process_t *proc)
+{
+    for (int i = 0; i < MAX_FILES; i++) proc->files[i] = NULL;
+    proc->files[0] = tty_open_file(0, O_RDONLY);
+    proc->files[1] = tty_open_file(0, O_WRONLY);
+    proc->files[2] = tty_open_file(0, O_WRONLY);
+}
+
+process_t *create_process_from_jo(const uint8_t *data, uint64_t size, char **argv, char **envp)
+{
+    const jo_header_t *hdr = (const jo_header_t *)data;
+    if (!data || jo_validate(hdr, size) < 0) { p_error("jo", "Bad jell-o header"); return NULL; }
+
+    process_t *proc = kmalloc(sizeof(process_t));
+    if (!proc) return NULL;
+    memset(proc, 0, sizeof(process_t));
+
+    proc->pid        = next_pid++;
+    proc->state      = TASK_READY;
+    proc->parent_pid = current_process ? current_process->pid : 0;
+    proc->priority   = PRIO_NORMAL;
+
+    void *kstack = kmalloc(32768);
+    if (!kstack) { kfree(proc); return NULL; }
+    proc->kstack_top = ((uintptr_t)kstack + 32768);
+
+    if (proc->pid == 1) init_process = proc;
+
+    if (process_populate_from_jo(proc, data, size, argv, envp) < 0) {
+        kfree(kstack);
+        kfree(proc);
+        return NULL;
+    }
+
+    jo_init_stdio(proc);
+    return proc;
+}
+
+/* Magic sniff, not extension: .jo (or an ELF with no name) routes here. */
+process_t *create_process_from_image(const uint8_t *data, uint64_t size, char **argv, char **envp)
+{
+    if (image_is_jo(data, size))
+        return create_process_from_jo(data, size, argv, envp);
+    return create_process_from_elf((uint8_t *)data, argv, envp);
+}
+
+typedef int (*populate_fn_t)(process_t *proc, const uint8_t *data, uint64_t size,
+                             char **argv, char **envp);
+static int populate_elf_wrap(process_t *proc, const uint8_t *data, uint64_t size,
+                             char **argv, char **envp)
+{
+    (void)size;
+    return process_populate_from_elf(proc, (uint8_t *)data, argv, envp);
+}
+static int populate_jo_wrap(process_t *proc, const uint8_t *data, uint64_t size,
+                            char **argv, char **envp)
+{
+    return process_populate_from_jo(proc, data, size, argv, envp);
+}
+
+static int replace_process_common(process_t *proc, const uint8_t *data, uint64_t size,
+                                  char **argv, char **envp, registers_t *regs,
+                                  populate_fn_t populate)
 {
     int argc = 0; if (argv) while (argv[argc]) argc++;
     int envc = 0; if (envp) while (envp[envc]) envc++;
@@ -657,7 +811,7 @@ int replace_process_with_elf(process_t *proc, uint8_t *elf_data, char **argv, ch
 
     uint64_t *old_pml4 = proc->pml4;
 
-    if (process_populate_from_elf(proc, elf_data, kargv, kenvp) < 0)
+    if (populate(proc, data, size, kargv, kenvp) < 0)
         goto fail_populate;
 
     for (int i = 3; i < MAX_FILES; i++) {
@@ -701,6 +855,23 @@ fail_args:
         kfree(kenvp);
     }
     return -1;
+}
+
+int replace_process_with_elf(process_t *proc, uint8_t *elf_data, char **argv, char **envp, registers_t *regs)
+{
+    return replace_process_common(proc, elf_data, 0, argv, envp, regs, populate_elf_wrap);
+}
+
+int replace_process_with_jo(process_t *proc, const uint8_t *data, uint64_t size, char **argv, char **envp, registers_t *regs)
+{
+    return replace_process_common(proc, data, size, argv, envp, regs, populate_jo_wrap);
+}
+
+int replace_process_with_image(process_t *proc, const uint8_t *data, uint64_t size, char **argv, char **envp, registers_t *regs)
+{
+    if (image_is_jo(data, size))
+        return replace_process_with_jo(proc, data, size, argv, envp, regs);
+    return replace_process_with_elf(proc, (uint8_t *)data, argv, envp, regs);
 }
 
 void load_elf(uint8_t *elf_data)

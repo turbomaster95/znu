@@ -85,6 +85,8 @@ typedef struct process {
 
     char name[32];
 
+    uint64_t exec_flags;     /* JO_F_* for .jo images (JO_F_SERVER = may register
+                                system ports, e.g. "elfd"), 0 for ELF             */
     struct zipc_proc *ipc;   /* IPC handle table + restart state (kernel/ipc.c) */
 } process_t;
 

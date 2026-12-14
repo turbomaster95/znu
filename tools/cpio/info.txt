@@ -1,3 +1,0 @@
-name = GNU cpio Archive Utility
-finalname = zncpio
-depends = gmake, patch

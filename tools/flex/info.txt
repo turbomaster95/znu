@@ -1,3 +1,0 @@
-name = GNU Flex
-finalname = znflex
-depends = gmake

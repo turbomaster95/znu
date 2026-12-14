@@ -1,2 +1,0 @@
-name = GNU Make
-finalname = zngmake

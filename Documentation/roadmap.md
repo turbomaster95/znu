@@ -59,6 +59,15 @@ This roadmap tracks the major work planned for Znu. New Items may get added or m
 - [ ] Add thread IDs
 - [ ] Add thread-local storage support
 
+### Phase A: Jell-o loader in-kernel
+
+- [x] Add `jo.h` header defining the jell-o file format (64-byte header: magic, version, flags, load_vaddr, entry_off, image_size, mem_size, stack_size)
+- [x] Implement `process_populate_from_jo` function in kernel to load .jo binaries
+- [x] Add magic sniffing in `sys_spawn`/`sys_execve` to route .jo files to the jell-o loader and ELF files to the traditional ELF loader
+- [x] Ship `/bin/init` as a .jo file (built with `gcc -static -nostdlib -ffreestanding -fno-pic -no-pie -T scripts/jo.ld` and `python3 scripts/mkjo.py`)
+- [ ] Fix the open iretq #GP / kernel_stack-after-exec bug before IPC-driven exec (critical for phase D)
+- [x] Ensure `do_wait` blocks at syscall boundary (already fixed, verify consistency for IPC)
+
 ## 3. Signals
 
 - [ ] Stabilize signal delivery
@@ -284,6 +293,78 @@ This roadmap tracks the major work planned for Znu. New Items may get added or m
 - [ ] Add semaphores
 - [ ] Add robust synchronization primitives
 - [ ] Audit IPC behavior across processes
+
+### Phase B: Ports/IPC + grants (zipc)
+
+Implement the `zipc` native IPC subsystem (`kernel/ipc.c`, syscall 401) as the substrate for moving the ELF loader, VFS, and drivers into userspace.
+
+#### Concepts
+
+- [x] **Ports**: Kernel objects implementing bounded FIFO queues (64 messages per port)
+- [x] **Handles**: Per-process capabilities to ports (small integers, unforgeable, generation-checked so stale ids after close/reuse return `-EBADF`)
+- [x] **Rights**: `SEND`, `RECV`, `GRANT` (may be dup'd/sent in a message), `REPLY` (one-shot)
+- [x] **Messages**: `label` + 6 words + ≤4 KiB payload + ≤4 handles per message
+- [x] **Calls**: Send + one-shot reply capability + wait, in one syscall
+- [x] **Names**: Tiny registry for bootstrap (`register("fs")` / `lookup("fs")`)
+
+#### Operations
+
+One syscall **401** (`zipc`) with op codes (new features are new ops, not new syscall numbers):
+
+- [x] `port` - create a new port
+- [x] `close` - close a handle
+- [x] `dup(h, rights)` - duplicate handle with reduced rights (only for handles with `GRANT`)
+- [x] `send` - send a message to a port
+- [x] `recv` - receive a message from a port
+- [x] `call` - atomic send + wait for reply (creates private reply port)
+- [x] `poll` - wait on up to 32 handles for readiness (`IN`, `OUT`, `HUP`, `ERR`)
+- [x] `register` - register a port name in the registry
+- [x] `unregister` - remove a name from the registry
+- [x] `lookup` - look up a port by name
+- [x] `stat` - get port statistics
+- [x] `info` - get port information
+
+#### RPC (call / reply)
+
+- [x] `call` creates a private reply port, sends request carrying a one-shot `SEND|REPLY` handle, and sleeps on the reply
+- [x] Server sees the reply handle in `msg.reply` and answers with `zipc_reply()` (a plain send; handle is consumed)
+- [x] If server closes the handle or dies without replying, caller gets `-EPIPE` instead of hanging forever
+- [x] Timeouts: `ZIPC_FOREVER` (-1), `ZIPC_NOWAIT` (0), or milliseconds
+
+#### Capabilities
+
+- [x] Handles are the only authority — you can only talk to ports you hold handles to
+- [x] `dup` can only *reduce* rights, and only for handles with `GRANT`
+- [x] Send handles inside a message (`nhandles`, `handles[]`); they must have `GRANT`. Default is copy; `ZIPC_MSG_MOVE` moves them. Receiver gets fresh handle ids in `msg.handles[]`
+- [x] `msg.sender` is filled in by the kernel (pid), so servers can identify clients
+- [x] Handles survive `execve`, are not inherited by `fork`. Bootstrap with the name registry (or pass a handle in a message)
+
+#### Failure semantics
+
+- [x] All send handles gone and queue empty: `recv` → `-EPIPE`; poll reports `IN|HUP`
+- [x] Receive side gone: `send` → `-EPIPE`; queued messages are discarded (their handles released)
+- [x] Process exit closes every handle immediately, so peers learn about it at exit, not at reap
+- [x] Registered names disappear when the service port loses its last receiver
+- [x] Receive buffer too small: `-EMSGSIZE`, `data_len` set to needed size, message stays queued
+- [x] Receiver handle table full: `-ENOSPC`, message stays queued
+
+#### Implementation notes
+
+- [x] One global irq-safe spinlock; user memory validated as mapped *before* the lock, copied with stac/clac inside it
+- [x] Blocking = **syscall restart**: task is parked and `rip -= 2` so `syscall` re-executes on wake. All copying happens in caller's own address space; wakeups are "mark runnable, retry decides", so spurious wakeups are harmless. Timeouts use `TASK_SLEEPING` + `sleep_deadline`; deadline kept across restarts
+- [x] Wait channels are the port pointer (and a global channel for `poll`); wakeups scan `processes[]` (MAX 64)
+- [x] Limits: 64 handles/process, 64 queued messages/port, 4 KiB payload, 32 names
+- [x] Known limits: handle cycle (port A's queue holding a handle to A) leaks until reboot; scheduler's park-then-save window (same as `tty`/`do_wait`) applies on SMP
+
+#### Userspace API
+
+- [x] Provide `include/zipc.h` userspace library with `zipc_port()`, `zipc_register()`, `zipc_lookup()`, `zipc_call()`, `zipc_serve()`, etc.
+- [x] Ship `user/ipcdemo` as a complete example (fork, serve, call, payloads)
+
+#### Server privilege
+
+- [x] `JO_F_SERVER` binary or init may `port_register("elfd")` — capability-ish privilege for loader server
+- [ ] Policy hook in `op_register` to restrict names (e.g. `sys.*`) to trusted pids
 
 ## 16. Time
 
