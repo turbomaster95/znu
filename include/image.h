@@ -20,6 +20,7 @@
 #define STBI_ONLY_JPEG
 #define STBI_LDR_TO_HDR(r,g,b) {0,0,0}
 #define STBI_STB_IMAGE_STB_IMAGE_H
+#define STBI_NO_THREAD_LOCALS
 #define float int
 #define double int
 
