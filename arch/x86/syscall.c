@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <entropy.h>
 #include <regs.h>
+#include <ipc.h>
 
 extern void hcf(void);
 extern void enable_nx_bit(void);
@@ -980,6 +981,14 @@ uint64_t syscall_handler(registers_t* regs) {
             kernel_shutdown();
             regs->rax = 0;
             return (uint64_t)regs;
+
+	case 401: { // zipc: native IPC (see Documentation/ipc.md)
+            long r = zipc_syscall(regs, arg1, arg2, arg3, arg4, arg5);
+            if (r == ZIPC_BLOCK)
+                return 1;                       // parked; syscall restarts on wake
+            regs->rax = (uint64_t)r;
+            return (uint64_t)regs;
+	}
 
 	case 400: // sys_zfilt
             regs->rax = (uint64_t)sys_zfilt((const void*)arg1, (size_t)arg2, (struct zfilt_result*)arg3);

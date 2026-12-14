@@ -110,7 +110,7 @@ void kmain(void) {
     tty_init();
     p_info("tty", "Initialized tty");
 
-    netdemo_start();
+    //netdemo_start();
 
     syscall_init();
     gs_init(stack_top);

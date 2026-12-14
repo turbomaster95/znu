@@ -1,4 +1,5 @@
 #include <proc.h>
+#include <ipc.h>
 #include <stdio.h>
 #include <string.h>
 #include <page.h>
@@ -184,6 +185,8 @@ static void process_close_files(process_t* proc) {
 static void process_destroy(process_t* proc) {
     if (!proc || proc == idle_process)
         return;
+
+    zipc_process_exit(proc);
 
     process_close_files(proc);
 
@@ -435,6 +438,8 @@ registers_t* do_exit(int code) {
 
     exiting->exit_code = code;
     exiting->state = TASK_ZOMBIE;
+
+    zipc_process_exit(exiting);   /* peers get EPIPE/HUP now, not at reap time */
 
     adopt_children(exiting);
 

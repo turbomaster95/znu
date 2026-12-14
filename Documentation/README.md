@@ -26,3 +26,4 @@ Descriptions in the documents distinguish between:
 - **Partial/stubbed** - an interface exists, but some operations are placeholders or incomplete.
 
 a function existing in a header is not treated as proof that a complete subsystem exists.
+- `ipc.md` - zipc, the native IPC (ports, handles, call/reply, name registry)

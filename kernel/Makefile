@@ -36,6 +36,7 @@ obj-$(CONFIG_SMP) += smp.o
 obj-$(CONFIG_SMP) += smplog.o
 obj-$(CONFIG_SMP) += mailbox.o
 obj-y += signal.o
+obj-y += ipc.o
 CFLAGS_diskio.o += -I$(srctree)/lib/fatfs/source
 obj-y += diskio.o
 obj-$(CONFIG_KTEST) += tests.o

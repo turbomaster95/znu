@@ -32,7 +32,8 @@ typedef enum {
 typedef enum {
     WAIT_NONE,
     WAIT_CHILD,
-    WAIT_TTY
+    WAIT_TTY,
+    WAIT_IPC
 } process_wait_reason_t;
 
 #define MAX_PROCESSES 64
@@ -83,6 +84,8 @@ typedef struct process {
     bool inside_signal_handler;
 
     char name[32];
+
+    struct zipc_proc *ipc;   /* IPC handle table + restart state (kernel/ipc.c) */
 } process_t;
 
 extern process_t* processes[MAX_PROCESSES];

@@ -110,6 +110,18 @@ void tendril_glue_dma_barrier(void) {
     tendril_memory_barrier();
 }
 
+uint8_t tendril_glue_read8(void *ctx, uint32_t offset) {
+    znu_tendril_ctx_t *hc = ctx;
+    if (!hc) return 0;
+
+    if (hc->io) return inb((uint16_t)(hc->io_base + offset));
+    if (!hc->mmio) return 0;
+
+    uint8_t value = *(volatile uint8_t *)(hc->mmio + offset);
+    tendril_memory_barrier();
+    return value;
+}
+
 uint16_t tendril_glue_read16(void *ctx, uint32_t offset) {
     znu_tendril_ctx_t *hc = ctx;
     if (!hc) return 0;
@@ -132,6 +144,19 @@ uint32_t tendril_glue_read32(void *ctx, uint32_t offset) {
     uint32_t value = *(volatile uint32_t *)(hc->mmio + offset);
     tendril_memory_barrier();
     return value;
+}
+
+void tendril_glue_write8(void *ctx, uint32_t offset, uint8_t value) {
+    znu_tendril_ctx_t *hc = ctx;
+    if (!hc) return;
+
+    tendril_memory_barrier();
+    if (hc->io) {
+        outb((uint16_t)(hc->io_base + offset), value);
+        return;
+    }
+    if (hc->mmio) *(volatile uint8_t *)(hc->mmio + offset) = value;
+    tendril_memory_barrier();
 }
 
 void tendril_glue_write16(void *ctx, uint32_t offset, uint16_t value) {

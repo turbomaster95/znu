@@ -6,6 +6,7 @@ export KBUILD_CPPFLAGS
 #subdir-y += skeleton/
 
 subdir-y += hello
+subdir-y += ipcdemo
 subdir-y += poweroff
 subdir-y += test_shell
 subdir-y += ls

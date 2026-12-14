@@ -144,7 +144,7 @@ registers_t* k_exception_handler(registers_t *regs) {
 
 	if (!regs) panic("[idt] scheduler returned NULL");
 
-	net_poll();
+	//net_poll();
 	cnt++;
 	if (cnt == 1000) {
 	    // p_trace("TICK!");
