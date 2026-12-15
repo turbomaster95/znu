@@ -104,6 +104,19 @@ registers_t* k_exception_handler(registers_t *regs) {
                     (unsigned)regs->err_code);
         }
 
+        /* A fault in ring 3 belongs to the process: kill it and keep the system.
+         * Only kernel-mode faults (kernel bugs) are fatal. */
+        if ((regs->cs & 3) == 3 && current_process && current_process != idle_process) {
+            uint64_t fault_addr = 0;
+            if (int_no == 14) __asm__ volatile("mov %%cr2, %0" : "=r"(fault_addr));
+            int sig = (int_no == 6) ? 4 /* SIGILL */ : 11 /* SIGSEGV */;
+            debugln("[fault] pid %lu killed (signal %d): vector %d at RIP %p addr %p err 0x%x%s",
+                    (unsigned long)current_process->pid, sig, (int)int_no,
+                    (void*)regs->rip, (void*)fault_addr, (unsigned)regs->err_code,
+                    (int_no == 14 && fault_addr < 0x1000) ? " (NULL dereference)" : "");
+            return do_exit_fault(sig);
+        }
+
         lapic_broadcast_panic_nmi();
         debugln("\n--- CRITICAL CPU EXCEPTION at CPU %d : %d ---",
                 get_cpu_id(), (int)int_no);

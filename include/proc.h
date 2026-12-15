@@ -103,6 +103,7 @@ int add_process(process_t* proc);
 
 int do_wait(int pid, int* status, bool* should_block);
 registers_t* do_exit(int code);
+registers_t* do_exit_fault(int signo);
 process_t* clone_process(process_t* src, registers_t* regs);
 
 void kernel_signal_raise(process_t* proc, int signum);
