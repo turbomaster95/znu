@@ -1,5 +1,5 @@
 # copy the skeleton folder, edit it and rename the folder to your favorite name, then append it to this line.
-PROGS := hello ipcdemo poweroff test_shell ls shz fuzz ttytest evtest argt spin stackdump stackdumpS
+PROGS := hello ipcdemo poweroff test_shell ls shz fuzz ttytest evtest argt spin stackdump stackdump2
 # disabled, Makefiles kept: dahmon insmod skeleton dash
 
 USER_FRAGMENT := 1

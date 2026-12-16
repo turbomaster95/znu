@@ -115,7 +115,7 @@ global isr%1
 isr%1:
     ; Check if CPU already pushed an error code
     ; Real hardware error codes: 8, 10-14, 17, 21
-    %if !(%1 == 8 || (%1 >= 10 && %1 <= 14) || %1 == 17 || %1 == 21)
+    %if !(%1 == 8 || (%1 >= 10 && %1 <= 14) || %1 == 17 || %1 == 21 || %1 == 29 || %1 == 30)
         push 0      ; Push dummy error code
     %endif
     push %1         ; Push interrupt number

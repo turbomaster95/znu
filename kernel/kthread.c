@@ -12,6 +12,7 @@ extern void vmm_switch(uint64_t* pml4);
 extern int get_cpu_id(void);
 extern cpu_context_t cpu_contexts[MAX_CPUS];
 extern int current_process_index;
+extern cpu_context_t main_cpu_context;
 
 #define MAX_KTHREADS 64
 
@@ -65,6 +66,7 @@ static void kthread_update_stack(process_t* thread) {
     int cpu = get_cpu_id();
     tss_per_cpu[cpu].rsp0 = thread->kstack_top;
     cpu_contexts[cpu].kernel_stack = thread->kstack_top;
+    if (cpu == 0) main_cpu_context.kernel_stack = thread->kstack_top;
 }
 
 static void kthread_trampoline(void) {

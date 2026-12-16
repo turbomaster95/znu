@@ -77,14 +77,10 @@ registers_t* k_exception_handler(registers_t *regs) {
 
             bool not_present = !(regs->err_code & 0x01);
             bool is_user     =  (regs->err_code & 0x04) != 0;
-            bool is_fetch    =  (regs->err_code & 0x20) != 0;
+	    bool is_fetch = (regs->err_code & 0x10) != 0;
             bool is_stack    = (cr2 >= 0x7FFFF0000000ULL && cr2 < 0x800000000000ULL);
 
-            if (not_present && is_user && !is_fetch && is_stack
-                && current_process
-                && cr2 >= current_process->stack_min
-                && cr2 < regs->rsp) {
-
+	    if (not_present && is_user && !is_fetch && is_stack && (regs->cs & 3) == 3 && current_process && current_process != idle_process && cr2 >= current_process->stack_min && cr2 < regs->rsp) {
                 extern void* palloc_zero(void);
                 extern void map_page(uint64_t* pml4, uintptr_t virt,
                                      uint64_t phys, uint64_t flags);
