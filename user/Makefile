@@ -1,5 +1,5 @@
 # copy the skeleton folder, edit it and rename the folder to your favorite name, then append it to this line.
-PROGS := hello ipcdemo poweroff test_shell ls shz fuzz ttytest evtest argt spin
+PROGS := hello ipcdemo poweroff test_shell ls shz fuzz ttytest evtest argt spin stackdump stackdumpS
 # disabled, Makefiles kept: dahmon insmod skeleton dash
 
 USER_FRAGMENT := 1
@@ -7,7 +7,7 @@ srctree := $(abspath $(CURDIR)/..)
 include $(srctree)/scripts/Makefile.user
 
 PROG_BINS := $(addprefix $(SYSROOT_BIN)/,$(PROGS))
-$(foreach p,$(PROGS),$(eval PROG_$(p)_DEPS := $(wildcard $(srctree)/user/$(p)/*.c $(srctree)/user/$(p)/*.h)))
+$(foreach p,$(PROGS),$(eval PROG_$(p)_DEPS := $(wildcard $(srctree)/user/$(p)/*.c $(srctree)/user/$(p)/*.h $(srctree)/user/$(p)/*.S)))
 
 PHONY := all clean
 all: $(PROG_BINS)

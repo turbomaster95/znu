@@ -40,24 +40,29 @@ static uint64_t elf_flags_to_pte(uint32_t pflags, int user)
     return pte;
 }
 
-static inline void hhdm_write64(uint64_t *pml4, uintptr_t uva, uint64_t val)
-{
+static inline void hhdm_write64(uint64_t *pml4, uintptr_t uva, uint64_t val) {
     uintptr_t phys = vmm_virt_to_phys(pml4, uva);
+    if (!phys) {
+        p_error("elf", "hhdm_write64: unmapped user address %p", uva);
+        return;
+    }
     *(uint64_t *)(phys + hhdm_offset) = val;
 }
 
-static void hhdm_copy_to_user(uint64_t *pml4, uintptr_t uva,
-                               const void *src, size_t len)
-{
+static void hhdm_copy_to_user(uint64_t *pml4, uintptr_t uva, const void *src, size_t len) {
     const uint8_t *s = src;
     while (len > 0) {
-        uintptr_t phys       = vmm_virt_to_phys(pml4, uva);
-        uint64_t  page_off   = uva & 0xFFFULL;
-        uint64_t  chunk      = 0x1000ULL - page_off;
+        uintptr_t phys = vmm_virt_to_phys(pml4, uva);
+        if (!phys) {
+            p_error("elf", "hhdm_copy_to_user: unmapped user address %p", uva);
+            return;
+        }
+        size_t page_off = uva & 0xFFFULL;
+        size_t chunk = 0x1000 - page_off;
         if (chunk > len) chunk = len;
-        memcpy((void *)(phys + hhdm_offset + page_off), s, chunk);
+        memcpy((void *)(phys + hhdm_offset), s, chunk);
         uva += chunk;
-        s   += chunk;
+        s += chunk;
         len -= chunk;
     }
 }
@@ -310,7 +315,8 @@ static uintptr_t elf_build_stack(process_t *proc,
     
     /* Count slots to be pushed: auxv + envp_ptrs + argv_ptrs + argc */
     // int num_entries = 17 + (u_execfn ? 1 : 0);
-    int n_auxv = 14;
+    // int n_auxv = 14;
+    int n_auxv = 17 + (u_execfn ? 1 : 0);
     int total_slots = n_auxv + (envc + 1) + (argc + 1) + 1;
     if (total_slots & 1) sp -= 8;  /* alignment pad */
     sp &= ~0xFULL;                 /* final 16-byte align */
