@@ -62,4 +62,5 @@ int main(void) {
         enableRawMode();
     }
     exit(0);
+    return 0;
 }

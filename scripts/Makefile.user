@@ -1,0 +1,128 @@
+# Userspace build for init/ and user/*. Included as a fragment by
+# init/Makefile and user/*/Makefile (USER_FRAGMENT=1), and run directly
+# as the top-level driver (`make user`, `make init`).
+# No kernel flags; lib/ulibc is built by kbuild and only a prerequisite here.
+
+MAKEFLAGS += -rR
+.DEFAULT_GOAL := all
+
+ifeq ($(origin srctree),undefined)
+srctree := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
+endif
+
+SYSROOT_BIN ?= $(srctree)/configs/sysroot/bin
+ULIBC_LIB   := $(srctree)/lib/ulibc/built-in.a
+USER_LINKER := $(srctree)/user/user.ld
+
+rwildcard = $(wildcard $(1)$(2)) $(foreach d,$(wildcard $(1)*),$(call rwildcard,$(d)/,$(2)))
+USER_HEADERS := $(call rwildcard,$(srctree)/lib/ulibc/include/,*.h) \
+	$(wildcard $(srctree)/lib/ulibc/third-party/zline/*.h)
+
+ARCH ?= x86
+ifeq ($(origin CONFIG_CLANG),undefined)
+CONFIG_CLANG := $(shell sed -n 's/^CONFIG_CLANG=//p' $(srctree)/.config 2>/dev/null)
+endif
+
+ifeq ($(CONFIG_CLANG),y)
+USER_CC  := clang
+USER_LD  := ld.lld
+USER_CXX := clang++
+else
+USER_CC  := $(CROSS_COMPILE)gcc
+USER_LD  := $(CROSS_COMPILE)ld
+USER_CXX := $(CROSS_COMPILE)g++
+endif
+
+ifeq ($(ARCH),x86)
+USER_ARCH_CFLAGS := -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=small
+ifeq ($(CONFIG_CLANG),y)
+USER_ARCH_CFLAGS += --target=x86_64-elf
+endif
+else ifeq ($(ARCH),arm64)
+USER_ARCH_CFLAGS := -march=armv8-a
+ifeq ($(CONFIG_CLANG),y)
+USER_ARCH_CFLAGS += --target=aarch64-elf
+endif
+endif
+
+ifeq ($(CONFIG_CLANG),y)
+USER_SYSTEM_INCLUDE := -isystem $(shell $(USER_CC) -print-resource-dir 2>/dev/null)/include
+else
+USER_SYSTEM_INCLUDE := -isystem $(shell $(USER_CC) -print-file-name=include 2>/dev/null)
+endif
+
+USER_CFLAGS := \
+	-Wall -Wno-unused-function -Wno-unused-variable \
+	-Wno-format-truncation -Wno-misleading-indentation \
+	-Wno-format-security -Wno-incompatible-pointer-types \
+	-Werror-implicit-function-declaration -Wfatal-errors \
+	-fno-strict-aliasing -fno-common \
+	-fno-pic -fno-PIE -fno-stack-protector \
+	-fno-delete-null-pointer-checks -fno-sanitize=address \
+	-ffreestanding -nostdinc $(USER_SYSTEM_INCLUDE) \
+	-I$(srctree)/lib/ulibc/include \
+	-I$(srctree)/lib/ulibc/third-party/zline \
+	$(USER_ARCH_CFLAGS) $(USER_EXTRA_CFLAGS)
+
+USER_LDFLAGS := -static -nostdlib -z noexecstack
+
+ifeq ($(V),1)
+Q =
+else
+Q = @
+endif
+
+export srctree SYSROOT_BIN ULIBC_LIB USER_LINKER ARCH CROSS_COMPILE CONFIG_CLANG
+export USER_CC USER_LD USER_CXX USER_CFLAGS USER_LDFLAGS USER_ARCH_CFLAGS V Q
+
+USER_MAKE_VARS := srctree=$(srctree) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) \
+	CONFIG_CLANG=$(CONFIG_CLANG) USER_CC=$(USER_CC) USER_LD=$(USER_LD) \
+	USER_CFLAGS="$(USER_CFLAGS)" USER_LDFLAGS="$(USER_LDFLAGS)" \
+	USER_LINKER=$(USER_LINKER) SYSROOT_BIN=$(SYSROOT_BIN) \
+	ULIBC_LIB=$(ULIBC_LIB) V=$(V)
+
+
+%.o: %.c
+	$(Q)echo "  CC      $@"
+	$(Q)$(USER_CC) -c $(USER_CFLAGS) -MMD -MP -MF $(dir $@).$(notdir $@).d $< -o $@
+
+$(SYSROOT_BIN):
+	$(Q)mkdir -p $@
+
+$(ULIBC_LIB):
+	$(Q)echo "  GEN     $@ (via top-level kbuild: make lib/ulibc)"
+	$(Q)$(MAKE) -C $(srctree) lib/ulibc
+
+ifndef USER_FRAGMENT
+PHONY := all init user clean help
+all: init user
+	@:
+
+# gated on init's inputs, so up-to-date init doesn't recurse
+$(SYSROOT_BIN)/init: $(wildcard $(srctree)/init/*.c $(srctree)/init/*.h) \
+		$(srctree)/init/Makefile $(srctree)/scripts/Makefile.user \
+		$(srctree)/scripts/jo.ld $(srctree)/scripts/mkjo.py \
+		$(ULIBC_LIB) $(USER_HEADERS) | $(SYSROOT_BIN)
+	$(Q)echo "  BUILD   init"
+	$(Q)$(MAKE) -C $(srctree)/init $(USER_MAKE_VARS) $(SYSROOT_BIN)/init
+
+init: $(SYSROOT_BIN)/init
+	@:
+
+user:
+	$(Q)$(MAKE) -C $(srctree)/user $(USER_MAKE_VARS)
+
+clean:
+	$(Q)$(MAKE) -C $(srctree)/user $(USER_MAKE_VARS) clean
+	$(Q)$(MAKE) -C $(srctree)/init $(USER_MAKE_VARS) clean
+
+help:
+	@echo 'make user|init|all|clean   (top-level Makefile)'
+	@echo 'make -f scripts/Makefile.user [all|init|user|clean]'
+	@echo 'make -C user [<prog>|clean]  PROGS list is in user/Makefile'
+	@echo 'make -C user/<prog>          single program (copy user/skeleton)'
+	@echo 'make -C init                 /bin/init'
+	@echo 'V=1 = verbose'
+
+.PHONY: $(PHONY)
+endif

@@ -36,7 +36,7 @@ define filechk_offsets
 endef
 
 $(offsets-asm): $(srctree)/arch/$(ARCH)/asm-offsets.c $(srctree)/include/znu/offsets.h
-	$(CC) -S $(LINUXINCLUDE) $(KBUILD_CFLAGS) $(KBUILD_CPPFLAGS) -o $@ $<
+	$(Q)$(CC) -S $(LINUXINCLUDE) $(KBUILD_CFLAGS) $(KBUILD_CPPFLAGS) -o $@ $<
 
 $(offsets-file): $(offsets-asm) FORCE
 	$(call filechk,offsets)

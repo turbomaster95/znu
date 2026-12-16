@@ -1,32 +1,43 @@
+# disabled (not in PROGS): links musl instead of ulibc, see below
+
 BINNAME := insmod
+SRCS ?= main.c
 
-extra-y += $(BINNAME).elf
-obj-y := main.o
+USER_FRAGMENT := 1
+srctree := $(abspath $(CURDIR)/../..)
+include $(srctree)/scripts/Makefile.user
 
-KBUILD_CPPFLAGS := -I$(srctree)/lib/build-musl/sysr/usr/include
-LINUXINCLUDE    :=
-KBUILD_CPPFLAGS += -Wno-undef -Wa,--noexecstack
+MUSL_ROOT := $(srctree)/lib/build-musl/sysr/usr
+# musl instead of ulibc here:
+USER_CFLAGS := -Wall -Wno-undef -Wa,--noexecstack -fno-pic -fno-stack-protector \
+	-I$(MUSL_ROOT)/include $(USER_ARCH_CFLAGS)
+OBJS := $(SRCS:.c=.o)
 
-always-y += $(BINNAME).elf
+PHONY := all clean install
+all: $(SYSROOT_BIN)/$(BINNAME)
+	@:
 
-quiet_cmd_znu_ld = LD      $@
-      cmd_znu_ld = $(LD) -static -nostdlib -z noexecstack -T $(srctree)/init/linker.ld \
-	    $(srctree)/lib/build-musl/sysr/usr/lib/crt1.o \
-	    $(srctree)/lib/build-musl/sysr/usr/lib/crti.o \
-	    $(obj)/main.o \
-	    -L$(dir $(shell $(LD) -print-libgcc-file-name)) -lgcc \
-	    -Wl,--start-group \
-	    $(srctree)/lib/build-musl/sysr/usr/lib/libc.a \
-	    -Wl,--end-group \
-	    $(srctree)/lib/build-musl/sysr/usr/lib/crtn.o \
-	    -o $@
+$(BINNAME).elf: $(OBJS) $(MUSL_ROOT)/lib/libc.a Makefile $(srctree)/scripts/Makefile.user
+	$(Q)echo "  LD      $@"
+	$(Q)$(USER_LD) $(USER_LDFLAGS) -T $(USER_LINKER) \
+		$(MUSL_ROOT)/lib/crt1.o $(MUSL_ROOT)/lib/crti.o $(OBJS) \
+		-L$(dir $(shell $(USER_LD) -print-libgcc-file-name)) -lgcc \
+		--start-group $(MUSL_ROOT)/lib/libc.a --end-group \
+		$(MUSL_ROOT)/lib/crtn.o -o $@
 
-$(obj)/$(BINNAME).elf: $(obj)/main.o $(ULIBC_LIB) FORCE
-	$(call if_changed,znu_ld)
-	@mkdir -p $(srctree)/configs/sysroot/bin/
-	@cp $(obj)/$(BINNAME).elf $(srctree)/configs/sysroot/bin/$(BINNAME)
+$(SYSROOT_BIN)/$(BINNAME): $(BINNAME).elf | $(SYSROOT_BIN)
+	$(Q)echo "  INSTALL $@"
+	$(Q)cp $< $@
 
-$(obj)/%.o: $(src)/%.c FORCE
-	$(CC) -c $(CFLAGS) $(KBUILD_CFLAGS) $< -o $@
+install: $(SYSROOT_BIN)/$(BINNAME)
+	@:
 
-$(ULIBC_LIB): ;
+clean:
+	$(Q)echo "  CLEAN   user/$(BINNAME)"
+	$(Q)rm -f $(OBJS) $(BINNAME).elf $(SYSROOT_BIN)/$(BINNAME) $(patsubst %.o,.%.o.d,$(OBJS)) $(OBJS:.o=.d)
+
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+-include $(patsubst %.o,.%.o.d,$(OBJS))
+endif
+
+.PHONY: $(PHONY)

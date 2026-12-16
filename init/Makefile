@@ -1,33 +1,41 @@
-extra-y += init.elf init.jo
-obj-y := main.o
+# /bin/init: linked with jo.ld, shipped as .jo into sysroot/bin/init
 
-KBUILD_CPPFLAGS := -I$(srctree)/lib/ulibc/include -I$(srctree)/lib/ulibc/third-party/zline
-LINUXINCLUDE    :=
+BINNAME := init
+SRCS ?= main.c
 
-ULIBC_LIB := $(srctree)/lib/ulibc/built-in.a
-always-y += init.elf init.jo
+USER_FRAGMENT := 1
+srctree := $(abspath $(CURDIR)/..)
+include $(srctree)/scripts/Makefile.user
 
-quiet_cmd_znu_ld = LD      $@
-      cmd_znu_ld = $(LD) $(USER_CFLAGS) $(ARCH_LDFLAGS) -static -nostdlib \
-                     -z noexecstack \
-                     -T $(srctree)/scripts/jo.ld $(obj-y) \
-                     --start-group $(ULIBC_LIB) --end-group \
-                     -o $@
+JO_LINKER := $(srctree)/scripts/jo.ld
+OBJS      := $(SRCS:.c=.o)
 
-quiet_cmd_mkjo = MKJO    $@
-      cmd_mkjo = python3 $(srctree)/scripts/mkjo.py $(obj)/init.elf $@
+PHONY := all clean install
+all: $(SYSROOT_BIN)/init
+	@:
 
-# /bin/init ships as a jell-o (.jo) image: before elfd exists the kernel may
-# only load .jo at boot. The filename stays "init" (loader sniffs magic).
-$(obj)/init.jo: $(obj)/init.elf FORCE
-	$(call if_changed,mkjo)
-	@mkdir -p $(srctree)/configs/sysroot/bin/
-	@cp $@ $(srctree)/configs/sysroot/bin/init
+init.elf: $(OBJS) $(ULIBC_LIB) $(JO_LINKER) $(USER_HEADERS) Makefile $(srctree)/scripts/Makefile.user
+	$(Q)echo "  LD      $@"
+	$(Q)$(USER_LD) $(USER_LDFLAGS) -T $(JO_LINKER) $(OBJS) \
+		--start-group $(ULIBC_LIB) --end-group -o $@
 
-$(obj)/init.elf: $(addprefix $(obj)/,$(obj-y)) $(ULIBC_LIB) FORCE
-	$(call if_changed,znu_ld)
+init.jo: init.elf $(srctree)/scripts/mkjo.py
+	$(Q)echo "  MKJO    $@"
+	$(Q)python3 $(srctree)/scripts/mkjo.py $< $@
 
-$(obj)/%.o: $(src)/%.c FORCE
-	$(CC) -c $(CFLAGS) $(KBUILD_CFLAGS) $< -o $@
+$(SYSROOT_BIN)/init: init.jo | $(SYSROOT_BIN)
+	$(Q)echo "  INSTALL $@"
+	$(Q)cp $< $@
 
-$(ULIBC_LIB): ;
+install: $(SYSROOT_BIN)/init
+	@:
+
+clean:
+	$(Q)echo "  CLEAN   init"
+	$(Q)rm -f $(OBJS) init.elf init.jo $(SYSROOT_BIN)/init $(patsubst %.o,.%.o.d,$(OBJS)) $(OBJS:.o=.d)
+
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+-include $(patsubst %.o,.%.o.d,$(OBJS))
+endif
+
+.PHONY: $(PHONY)

@@ -1,3 +1,5 @@
+#include <generated/asm-offsets.h>
+
 default rel
 ; Put the random funcs i need here who dont require their own .S file :)
 
@@ -8,7 +10,7 @@ force_context_restore:
     mov rsp, rdi
 
     mov rax, [current_process]
-    mov rdx, [rax + 48]
+    mov rdx, [rax + OFFSET_KSTACK_TOP]
     mov [gs:0], rdx
 
     pop rax

@@ -96,6 +96,12 @@ Makefile
 ```
 
 Subsystem Makefiles live inside their corresponding source directories.
+Userspace follows the same pattern, minus kbuild: the top-level
+`make user` / `make init` targets drive `scripts/Makefile.user` (which owns
+the `USER_*` toolchain/flags, no kernel flags) and recurse into
+`user/Makefile` (the `PROGS` list), `init/Makefile`, and each
+`user/<prog>/Makefile`. `lib/ulibc` remains a kbuild build and is only a
+prerequisite there.
 
 The existing `Documentation/kbuild/` files document the Kbuild/Kconfig layer in more detail.
 

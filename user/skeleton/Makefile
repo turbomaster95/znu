@@ -1,28 +1,38 @@
-# This is a skeleton from which you can build user applications for znu
-# Copy this folder and rename to the name that you want your user app to be named and then,
-# simply change the BINNAME variable to the name of the folder which this Makefile is currently in.
+# skeleton: copy this dir, set BINNAME, add to PROGS in ../Makefile
 
 BINNAME := skeleton
+SRCS ?= main.c
+USER_EXTRA_CFLAGS :=
+EXTRA_USER_LDFLAGS :=
 
-extra-y += $(BINNAME).elf
-obj-y := main.o
+USER_FRAGMENT := 1
+srctree := $(abspath $(CURDIR)/../..)
+include $(srctree)/scripts/Makefile.user
 
-KBUILD_CPPFLAGS += -I$(srctree)/lib/ulibc/include
-LINUXINCLUDE    :=
+ELFNAME ?= $(BINNAME)
+OBJS    := $(SRCS:.c=.o)
 
-ULIBC_LIB := $(srctree)/lib/ulibc/built-in.a
+PHONY := all clean install
+all: $(SYSROOT_BIN)/$(BINNAME)
+	@:
 
-always-y += $(BINNAME).elf
+$(ELFNAME).elf: $(OBJS) $(ULIBC_LIB) $(USER_LINKER) $(USER_HEADERS) Makefile $(srctree)/scripts/Makefile.user
+	$(Q)echo "  LD      $@"
+	$(Q)$(USER_LD) $(USER_LDFLAGS) $(EXTRA_USER_LDFLAGS) -T $(USER_LINKER) $(OBJS) $(ULIBC_LIB) -o $@
 
-quiet_cmd_znu_ld = LD      $@
-      cmd_znu_ld = $(LD) -static -nostdlib -z noexecstack -T $(srctree)/init/linker.ld $(obj)/main.o $(ULIBC_LIB) -o $@
+$(SYSROOT_BIN)/$(BINNAME): $(ELFNAME).elf | $(SYSROOT_BIN)
+	$(Q)echo "  INSTALL $@"
+	$(Q)cp $< $@
 
-$(obj)/$(BINNAME).elf: $(obj)/main.o $(ULIBC_LIB) FORCE
-	$(call if_changed,znu_ld)
-	@mkdir -p $(srctree)/configs/sysroot/bin/
-	@cp $(obj)/$(BINNAME).elf $(srctree)/configs/sysroot/bin/$(BINNAME)
+install: $(SYSROOT_BIN)/$(BINNAME)
+	@:
 
-$(obj)/%.o: $(src)/%.c FORCE
-	$(CC) -c $(CFLAGS) $(KBUILD_CFLAGS) $< -o $@
+clean:
+	$(Q)echo "  CLEAN   user/$(BINNAME)"
+	$(Q)rm -f $(OBJS) $(ELFNAME).elf $(SYSROOT_BIN)/$(BINNAME) $(patsubst %.o,.%.o.d,$(OBJS)) $(OBJS:.o=.d)
 
-$(ULIBC_LIB): ;
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+-include $(patsubst %.o,.%.o.d,$(OBJS))
+endif
+
+.PHONY: $(PHONY)

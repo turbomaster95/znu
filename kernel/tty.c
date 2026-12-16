@@ -69,7 +69,9 @@ static void tty_wake_reader(tty_t* tty) {
     proc->wait_channel = NULL;
     proc->wait_pid = -1;
     proc->state = TASK_READY;
+    #ifdef KRNLDBG
     p_trace("tty", "waking pid=%llu state=%d", proc->pid, proc->state);
+    #endif
 }
 
 size_t tty_read(tty_t* tty, char* buf, size_t count, bool nonblock) {

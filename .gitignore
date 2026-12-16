@@ -33,6 +33,7 @@
 *.order
 modules.builtin
 *.elf
+*.out
 *.jo
 *.bin
 *.gz

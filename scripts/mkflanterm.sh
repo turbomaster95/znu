@@ -18,8 +18,13 @@ if [ -f "$CONF" ]; then
     CROSS_COMPILE=$(grep "CONFIG_CROSS_COMPILE=" "$CONF" | cut -d'=' -f2 | tr -d '"')
 fi
 
-CC="${CROSS_COMPILE}gcc"
-LD="${CROSS_COMPILE}ld"
+if grep -q '^CONFIG_CLANG=y' "$CONF" 2>/dev/null; then
+    CC="clang"
+    LD="ld.lld"
+else
+    CC="${CROSS_COMPILE}gcc"
+    LD="${CROSS_COMPILE}ld"
+fi
 
 if [ -z "$(command -v "$CC")" ]; then
     echo "Error: Compiler '$CC' not found in PATH."

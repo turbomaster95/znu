@@ -456,12 +456,11 @@ objs-y		+= arch
 ifeq ($(ARCH),x86)
 objs-y		+= drivers
 endif
-user-y		:= user
-user-y		+= init
 libs-y		:= lib
 ulibc-y		:= lib/ulibc
 
-$(TARGET)-dirs	:= $(objs-y) $(libs-y) $(ulibc-y) $(user-y)
+# init/ and user/* are not kbuild dirs; see user/init below
+$(TARGET)-dirs	:= $(objs-y) $(libs-y) $(ulibc-y)
 $(TARGET)-objs	:= $(patsubst %,%/built-in.a, $(objs-y))
 $(TARGET)-libs	:= $(patsubst %,%/built-in.a, $(libs-y))
 $(TARGET)-all	:= $($(TARGET)-objs) $($(TARGET)-libs) $(LEGAL_OBJ)
@@ -516,7 +515,7 @@ quiet_cmd_mkiso = MKISO   $(STARGET) -> $(ISO_STR)
 quiet_cmd_mkyuki = MKYUKI yuki/Znu.efi
       cmd_mkyuki = $(srctree)/scripts/mkyuki.sh $(srctree) $(MFORMAT) $(MCOPY) $(MMD)
 
-$(TARGET).a: scripts/embsym/embsym $($(TARGET)-all) FORCE
+$(TARGET).a: scripts/embsym/embsym $($(TARGET)-all) user init FORCE
 	$(call if_changed,$(TARGET)_a)
 
 $(TARGET): $(TARGET).a FORCE 
@@ -571,8 +570,16 @@ endif
 #$(vmlinux-dirs): prepare scripts
 # Dependencies between directories to prevent race conditions in parallel builds
 
-init: user lib lib/ulibc
+# userspace via scripts/Makefile.user, after lib/ulibc
+PHONY += user init
 user: lib/ulibc
+	$(Q)$(MAKE) -f $(srctree)/scripts/Makefile.user \
+		srctree=$(srctree) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) user
+
+init: lib/ulibc
+	$(Q)$(MAKE) -f $(srctree)/scripts/Makefile.user \
+		srctree=$(srctree) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) init
+
 lib: lib/ulibc
 
 PHONY += $($(TARGET)-dirs)
@@ -600,11 +607,15 @@ clean: rm-dirs  := $(CLEAN_DIRS)
 clean: rm-files := $(CLEAN_FILES)
 clean-dirs      := $(addprefix _clean_, $($(TARGET)-dirs))
 
-PHONY += $(clean-dirs) clean archclean
+PHONY += $(clean-dirs) clean archclean user-clean
 $(clean-dirs):
 	$(Q)$(MAKE) $(clean)=$(patsubst _clean_%,%,$@)
 
-clean: $(clean-dirs)
+user-clean:
+	$(Q)$(MAKE) -f $(srctree)/scripts/Makefile.user \
+		srctree=$(srctree) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) clean
+
+clean: $(clean-dirs) user-clean
 	$(call cmd,rmdirs)
 	$(call cmd,rmfiles)
 	@find . $(RCS_FIND_IGNORE) \
@@ -670,6 +681,8 @@ help:
 	@echo  '* $(TARGET)	  - Build the application'
 	@echo  '  dir/            - Build all files in dir and below'
 	@echo  '  run             - Run the application in QEMU'
+	@echo  '  user            - Build user/* programs (scripts/Makefile.user)'
+	@echo  '  init            - Build /bin/init (scripts/Makefile.user)'
 	@echo  '  dir/file.[oisS] - Build specified target only'
 	@echo  '  dir/file.lst    - Build specified mixed source/assembly target only'
 	@echo  '                    (requires a recent binutils and recent build (System.map))'

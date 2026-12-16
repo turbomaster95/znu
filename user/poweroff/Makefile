@@ -1,22 +1,38 @@
-extra-y += poweroff.elf
-obj-y := main.o
+# poweroff: copy user/skeleton, set BINNAME, add to PROGS in ../Makefile
 
-KBUILD_CPPFLAGS += -I$(srctree)/lib/ulibc/include
-LINUXINCLUDE    :=
+BINNAME := poweroff
+SRCS ?= main.c
+USER_EXTRA_CFLAGS :=
+EXTRA_USER_LDFLAGS :=
 
-ULIBC_LIB := $(srctree)/lib/ulibc/built-in.a
+USER_FRAGMENT := 1
+srctree := $(abspath $(CURDIR)/../..)
+include $(srctree)/scripts/Makefile.user
 
-always-y += poweroff.elf
+ELFNAME ?= $(BINNAME)
+OBJS    := $(SRCS:.c=.o)
 
-quiet_cmd_znu_ld = LD      $@
-      cmd_znu_ld = $(LD) -static -nostdlib -z noexecstack -T $(srctree)/init/linker.ld $(obj)/main.o $(ULIBC_LIB) -o $@
+PHONY := all clean install
+all: $(SYSROOT_BIN)/$(BINNAME)
+	@:
 
-$(obj)/poweroff.elf: $(obj)/main.o $(ULIBC_LIB) FORCE
-	$(call if_changed,znu_ld)
-	@mkdir -p $(srctree)/configs/sysroot/bin/
-	@cp $(obj)/poweroff.elf $(srctree)/configs/sysroot/bin/poweroff
+$(ELFNAME).elf: $(OBJS) $(ULIBC_LIB) $(USER_LINKER) $(USER_HEADERS) Makefile $(srctree)/scripts/Makefile.user
+	$(Q)echo "  LD      $@"
+	$(Q)$(USER_LD) $(USER_LDFLAGS) $(EXTRA_USER_LDFLAGS) -T $(USER_LINKER) $(OBJS) $(ULIBC_LIB) -o $@
 
-$(obj)/%.o: $(src)/%.c FORCE
-	$(CC) -c $(CFLAGS) $(KBUILD_CFLAGS) $< -o $@
+$(SYSROOT_BIN)/$(BINNAME): $(ELFNAME).elf | $(SYSROOT_BIN)
+	$(Q)echo "  INSTALL $@"
+	$(Q)cp $< $@
 
-$(ULIBC_LIB): ;
+install: $(SYSROOT_BIN)/$(BINNAME)
+	@:
+
+clean:
+	$(Q)echo "  CLEAN   user/$(BINNAME)"
+	$(Q)rm -f $(OBJS) $(ELFNAME).elf $(SYSROOT_BIN)/$(BINNAME) $(patsubst %.o,.%.o.d,$(OBJS)) $(OBJS:.o=.d)
+
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+-include $(patsubst %.o,.%.o.d,$(OBJS))
+endif
+
+.PHONY: $(PHONY)
