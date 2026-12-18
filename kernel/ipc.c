@@ -622,6 +622,7 @@ static void loader_abort_locked(process_t *cur, zipc_proc_t *P)
     cur->wait_channel = NULL;
     memset(&P->pend, 0, sizeof P->pend);
     port_drop(rp, ZIPC_R_SEND);            /* kernel's ref */
+    port_drop(rp, ZIPC_R_RECV);            /* kernel's ref */
 }
 
 long zipc_loader_call(registers_t *regs, const char *name, uint64_t label,
@@ -667,6 +668,7 @@ long zipc_loader_call(registers_t *regs, const char *name, uint64_t label,
     rp->qmax = 1;
     rp->loader_waiting = true;
     port_hold(rp, ZIPC_R_SEND);            /* kernel's own ref, held until reply */
+    port_hold(rp, ZIPC_R_RECV);            /* kernel receives replies on this port */
 
     if (data_len) {
         m->data = kmalloc(data_len);
@@ -690,6 +692,7 @@ long zipc_loader_call(registers_t *regs, const char *name, uint64_t label,
     if (r) {
         kmsg_free(m);                       /* also drops the message's reply ref */
         port_drop(rp, ZIPC_R_SEND);         /* kernel's ref */
+        port_drop(rp, ZIPC_R_RECV);         /* kernel's ref */
         spinlock_irq_restore(&ipc_lock, fl);
         return r;
     }
