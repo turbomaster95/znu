@@ -76,10 +76,12 @@ extern uint64_t get_timer_ticks(void);
 
 static void wake_chan(void *ch)
 {
+    p_debug("ipc", "wake_chan: ENTRY ch=%p", ch);
     for (int i = 0; i < MAX_PROCESSES; i++) {
         process_t *p = processes[i];
         if (!p || p->wait_reason != WAIT_IPC || p->wait_channel != ch) continue;
         if (p->state != TASK_WAITING && p->state != TASK_SLEEPING) continue;
+        p_debug("ipc", "wake_chan: waking pid=%d state=%d", p->pid, p->state);
         p->state = TASK_READY;
         p->sleep_deadline = 0;
         p->wait_reason = WAIT_NONE;
@@ -226,6 +228,7 @@ static long wait_on(process_t *cur, zipc_proc_t *P, registers_t *regs, void *cha
         P->pend.dl_set = true;
         P->pend.deadline = (timeout > 0) ? now + (uint64_t)timeout : 0;
     } else if (P->pend.deadline && now >= P->pend.deadline) {
+        p_debug("ipc", "wait_on: timeout expired, chan=%p timeout=%lldms", chan, (long long)timeout);
         return -ETIMEDOUT;
     }
     cur->wait_reason  = WAIT_IPC;
@@ -233,6 +236,7 @@ static long wait_on(process_t *cur, zipc_proc_t *P, registers_t *regs, void *cha
     if (P->pend.deadline) { cur->sleep_deadline = P->pend.deadline; cur->state = TASK_SLEEPING; }
     else                  { cur->state = TASK_WAITING; }
     regs->rip -= 2;                       /* re-execute `syscall` when we run again */
+    p_debug("ipc", "wait_on: parking on chan=%p timeout=%lldms state=%d", chan, (long long)timeout, cur->state);
     return ZIPC_BLOCK;
 }
 
@@ -288,6 +292,7 @@ static long msg_resolve(zipc_proc_t *P, kmsg_t *m)
 
 static long enqueue(zipc_proc_t *P, zport_t *t, kmsg_t *m)    /* lock held; consumes m on success */
 {
+    p_debug("ipc", "enqueue: ENTRY t=%p t->recv_refs=%u t->qlen=%u t->qmax=%u", t, t ? t->recv_refs : 999u, t ? t->qlen : 999u, t ? t->qmax : 999u);
     if (t->recv_refs == 0) return -EPIPE;
     if (t->qlen >= t->qmax) return -EAGAIN;
     long r = msg_resolve(P, m);
@@ -296,6 +301,7 @@ static long enqueue(zipc_proc_t *P, zport_t *t, kmsg_t *m)    /* lock held; cons
     if (t->tail) t->tail->next = m; else t->head = m;
     t->tail = m;
     t->qlen++;
+    p_debug("ipc", "enqueue: SUCCESS, t->head=%p t->qlen=%u", t->head, t->qlen);
     /* in-flight refs (taken in resolve) keep every moved port alive across the closes below */
     if (m->flags & ZIPC_MSG_MOVE)
         for (uint32_t i = 0; i < m->nh; i++) { zh_t *h = hget(P, m->ids[i], 0); if (h) hclose(h); }
@@ -376,10 +382,12 @@ static long op_dup(zipc_proc_t *P, zipc_t id, uint32_t rights)
 static long send_locked(process_t *cur, zipc_proc_t *P, registers_t *regs, zipc_t id, kmsg_t *m, int64_t timeout)
 {
     zh_t *h = hget(P, id, ZIPC_R_SEND);
+    p_debug("ipc", "send_locked: id=%u h=%p port=%p one_shot=%d", id, h, h ? h->port : (void*)0, h ? (h->rights & ZIPC_R_REPLY) != 0 : -1);
     if (!h) return -EBADF;
     zport_t *t = h->port;
     bool one_shot = h->rights & ZIPC_R_REPLY;
     long r = enqueue(P, t, m);
+    p_debug("ipc", "send_locked: enqueue returned %ld, t->qlen=%u t->qmax=%u", r, t ? t->qlen : 999u, t ? t->qmax : 999u);
     if (r == -EAGAIN) return wait_on(cur, P, regs, t, timeout);
     if (r == 0 && one_shot) { h = hget(P, id, 0); if (h) hclose(h); }
     return r;
@@ -606,6 +614,7 @@ long zipc_syscall(registers_t *regs, uint64_t op, uint64_t a1, uint64_t a2, uint
 static void loader_abort_locked(process_t *cur, zipc_proc_t *P)
 {
     zport_t *rp = P->loader.rp;
+    p_debug("ipc", "loader_abort_locked: ENTRY rp=%p pid=%d", rp, cur ? (int)cur->pid : -1);
     if (!rp) return;
     P->loader.rp = NULL;
     rp->loader_waiting = false;
@@ -623,14 +632,20 @@ long zipc_loader_call(registers_t *regs, const char *name, uint64_t label,
     if (!cur) return -ESRCH;
     if (data_len > ZIPC_MAX_DATA) return -EMSGSIZE;
 
+    p_debug("ipc", "zipc_loader_call: ENTRY name='%s' label=%llu pid=%d", name, (unsigned long long)label, cur ? (int)cur->pid : -1);
+
     uint64_t fl = spinlock_irq_save(&ipc_lock);
     zipc_proc_t *P = proc_ipc(cur, true);
     if (!P) { spinlock_irq_restore(&ipc_lock, fl); return -ENOMEM; }
 
     /* Restart of an in-flight call: just re-park on the same reply port. */
     if (P->loader.rp) {
+        p_debug("ipc", "zipc_loader_call: restart, waiting on rp=%p timeout=%dms", P->loader.rp, LOADER_RPC_TIMEOUT_MS);
         long r = wait_on(cur, P, regs, P->loader.rp, LOADER_RPC_TIMEOUT_MS);
-        if (r != ZIPC_BLOCK) loader_abort_locked(cur, P);  /* timed out */
+        if (r != ZIPC_BLOCK) {
+            p_debug("ipc", "zipc_loader_call: restart wait_on returned %ld, aborting", r);
+            loader_abort_locked(cur, P);
+        }
         spinlock_irq_restore(&ipc_lock, fl);
         return r;
     }
@@ -681,8 +696,14 @@ long zipc_loader_call(registers_t *regs, const char *name, uint64_t label,
 
     P->loader.rp = rp;
     memset(&P->pend, 0, sizeof P->pend);    /* fresh timeout window */
+    p_debug("ipc", "zipc_loader_call: enqueued, setting loader.rp=%p, about to wait_on", rp);
     r = wait_on(cur, P, regs, rp, LOADER_RPC_TIMEOUT_MS);
-    if (r != ZIPC_BLOCK) loader_abort_locked(cur, P);      /* timed out */
+    if (r != ZIPC_BLOCK) {
+        p_debug("ipc", "zipc_loader_call: wait_on returned %ld (not BLOCK), aborting", r);
+        loader_abort_locked(cur, P);
+    } else {
+        p_debug("ipc", "zipc_loader_call: wait_on returned ZIPC_BLOCK, parked caller");
+    }
     spinlock_irq_restore(&ipc_lock, fl);
     return r;
 }
@@ -690,12 +711,18 @@ long zipc_loader_call(registers_t *regs, const char *name, uint64_t label,
 long zipc_loader_result(uint64_t *word, uint8_t *buf, uint32_t cap, uint32_t *len)
 {
     process_t *cur = current_process;
-    if (!cur || !cur->ipc || !cur->ipc->loader.rp) return 0;
+    if (!cur || !cur->ipc || !cur->ipc->loader.rp) {
+        p_debug("ipc", "zipc_loader_result: no loader.rp (ipc=%p rp=%p), returning 0",
+                cur ? cur->ipc : (void*)0, cur && cur->ipc ? cur->ipc->loader.rp : (void*)0);
+        return 0;
+    }
 
     uint64_t fl = spinlock_irq_save(&ipc_lock);
     zipc_proc_t *P = cur->ipc;
     zport_t *rp = P->loader.rp;
     long r = -EAGAIN;
+
+    p_debug("ipc", "zipc_loader_result: entry, rp=%p head=%p send_refs=%u", rp, rp->head, rp->send_refs);
 
     if (rp->head) {
         kmsg_t *m = rp->head;
@@ -703,8 +730,8 @@ long zipc_loader_result(uint64_t *word, uint8_t *buf, uint32_t cap, uint32_t *le
         if (!rp->head) rp->tail = NULL;
         rp->qlen--;
         if (word) {
-            word[0] = m->label;             /* 0 = success, negative = -errno */
-            word[1] = m->w[0];              /* spawn: pid / exec: staged handle */
+            word[0] = m->label;
+            word[1] = m->w[0];
             word[2] = m->w[1];
             word[3] = m->w[2];
         }
@@ -714,13 +741,17 @@ long zipc_loader_result(uint64_t *word, uint8_t *buf, uint32_t cap, uint32_t *le
             if (buf && n) memcpy(buf, m->data, n);
         }
         if (len) *len = n;
-        kmsg_free(m);                       /* request's reply ref was dropped on deliver */
-        loader_abort_locked(cur, P);        /* drops kernel ref; clears wait state */
+        kmsg_free(m);
+        loader_abort_locked(cur, P);
+        p_debug("ipc", "zipc_loader_result: consumed reply, label=%llu w0=%llu, returning 1", (unsigned long long)m->label, (unsigned long long)m->w[0]);
         r = 1;
     } else if (rp->send_refs <= 1) {
         /* Only our own send ref remains: the server died without replying. */
+        p_debug("ipc", "zipc_loader_result: send_refs=%u <= 1, server died, returning -EPIPE", rp->send_refs);
         loader_abort_locked(cur, P);
         r = -EPIPE;
+    } else {
+        p_debug("ipc", "zipc_loader_result: no reply yet, returning -EAGAIN");
     }
     spinlock_irq_restore(&ipc_lock, fl);
     return r;

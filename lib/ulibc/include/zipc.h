@@ -40,7 +40,7 @@ static inline long zipc_recv(zipc_t h, struct zipc_msg *m, long long timeout_ms)
 static inline long zipc_call(zipc_t h, const struct zipc_msg *req, struct zipc_msg *rep, long long timeout_ms)
                                                             { return zipc_raw(ZIPC_OP_CALL, h, (long)req, (long)rep, timeout_ms); }
 /* reply to a message received with m->reply != 0 (the reply handle is consumed) */
-static inline long zipc_reply(zipc_t reply, const struct zipc_msg *m) { return zipc_send(reply, m, ZIPC_NOWAIT); }
+static inline long zipc_reply(zipc_t reply, const struct zipc_msg *m) { return zipc_send(reply, m, ZIPC_FOREVER); }
 static inline long zipc_poll(struct zipc_pollfd *fds, unsigned n, long long timeout_ms)
                                                             { return zipc_raw(ZIPC_OP_POLL, (long)fds, n, timeout_ms, 0); }
 static inline long zipc_register(zipc_t h, const char *name){ return zipc_raw(ZIPC_OP_REGISTER, h, (long)name, 0, 0); }

@@ -85,6 +85,7 @@ static int handle(void *ctx, const struct zipc_msg *req, struct zipc_msg *rep)
     rep->label = (uint64_t)result;
     rep->w[0] = out;
     rep->w[1] = 0;
+    printf("elfd: handle: sending reply label=%llu w[0]=%llu data_len=%u\n", (unsigned long long)rep->label, (unsigned long long)rep->w[0], rep->data_len);
     return 0;
 }
 

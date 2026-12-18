@@ -117,23 +117,28 @@ void try_spawn_program(const char *line) {
 
     int pid = -1;
     const char *prefixes[] = {"", "/bin/", "/sbin/"};
-    
+    char *orig_arg0 = args[0];   /* save original; args[0] gets overwritten per prefix */
+
     for (int i = 0; i < 3; i++) {
         char path[256];
-        snprintf(path, sizeof(path), "%s%s", prefixes[i], args[0]);
-        
+        snprintf(path, sizeof(path), "%s%s", prefixes[i], orig_arg0);
+
         char *path_copy = strdup(path);
-        args[0] = path_copy; 
+        args[0] = path_copy;
 
         printf("DEBUG: Spawning '%s' with arg[1]: '%s'\n", args[0], args[1] ? args[1] : "NULL");
         pid = sys_spawn(args[0], args, NULL);
+        printf("DEBUG: sys_spawn('%s') returned %d\n", args[0], pid);
 
         if (pid >= 0) {
+            printf("DEBUG: sys_wait(%d, NULL)\n", pid);
             sys_wait(pid, NULL);
+            printf("DEBUG: sys_wait(%d) done\n", pid);
             free(path_copy);
             break;
         }
         free(path_copy);
+        args[0] = orig_arg0;     /* restore so next prefix builds from the original */
     }
 
     free(line_copy);
@@ -169,11 +174,11 @@ void run_config(void) {
 
             if (*line != '#' && *line != '\0') {
 
-                printf("zInit: Spawning %s -i...\n", line);
+                printf("zInit: Spawning %s -i ...\n", line);
 
                 char *argv[] = {
                     line,
-                    "-i",
+		    "-i",
                     NULL
                 };
 

@@ -114,13 +114,16 @@ static void init_fpu(process_t *proc)
 
 int proc_api_reparent(uint64_t pid, uint64_t parent_pid)
 {
+    p_debug("proc", "proc_api_reparent: pid=%llu parent_pid=%llu", (unsigned long long)pid, (unsigned long long)parent_pid);
     for (int i = 0; i < MAX_PROCESSES; i++) {
         process_t *p = processes[i];
         if (p && p->pid == pid) {
             p->parent_pid = parent_pid;
+            p_debug("proc", "proc_api_reparent: found pid=%llu, reparented", (unsigned long long)pid);
             return 0;
         }
     }
+    p_debug("proc", "proc_api_reparent: pid=%llu NOT FOUND", (unsigned long long)pid);
     return -ESRCH;
 }
 
