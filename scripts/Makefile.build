@@ -217,7 +217,7 @@ ifeq ($(ARCH),arm64)
 quiet_cmd_as_o_S = AS $(quiet_modtag)  $@
       cmd_as_o_S = $(CC) $(a_flags) -c -o $@ $<
 else
-quiet_cmd_as_o_S = NASM $(quiet_modtag) $@
+quiet_cmd_as_o_S = NASM $(quiet_modtag)$@
       cmd_as_o_S = $(NASM) -f elf64 -o $@ $< -MD $(depfile)
 endif
 
@@ -239,13 +239,15 @@ cmd_as_i = $(NASM) -f elf64 -o $@ $< -MD $(depfile)
 $(obj)/%.o: $(obj)/%.i FORCE
 	$(call if_changed,as_i)
 
+targets += $(patsubst $(src)/%.p.S,$(obj)/%.i,$(wildcard $(src)/*.p.S))
+
 # Compile GAS assembler sources (.asm)
 # ---------------------------------------------------------------------------
 
 modkern_aflags := $(KBUILD_AFLAGS_KERNEL) $(AFLAGS_KERNEL)
 
 quiet_cmd_as_Asm_asm = CPP $(quiet_modtag) $@
-cmd_as_Asm_asm       = $(CPP) $(a_flags)   -o $@ $< 
+cmd_as_Asm_asm       = $(CPP) $(a_flags)   -o $@ $<
 
 $(obj)/%.Asm: $(src)/%.asm FORCE
 	$(call if_changed_dep,as_Asm_asm)

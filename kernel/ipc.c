@@ -48,6 +48,7 @@ struct zport {
     kmsg_t *head, *tail;
     uint32_t qlen, qmax;
     int name_idx;                /* 1-based index into names[], 0 = unnamed */
+    bool loader_waiting;         /* kernel zipc_loader_call() is parked on us */
 };
 
 typedef struct { zport_t *port; uint32_t rights; uint16_t gen; } zh_t;
@@ -60,6 +61,9 @@ typedef struct zipc_proc {
         bool     dl_set;
         uint64_t deadline;       /* ticks (ms); 0 = forever */
     } pend;
+    struct {                     /* kernel-initiated call to a named service */
+        zport_t *rp;             /* our reply port; non-NULL => call in flight */
+    } loader;
 } zipc_proc_t;
 
 static spinlock_t ipc_lock = SPINLOCK_INIT;
@@ -109,7 +113,12 @@ static void port_hold(zport_t *p, uint32_t rights)
 static void port_drop(zport_t *p, uint32_t rights)
 {
     bool hup = false;                  /* a side just vanished: blocked peers must re-check */
-    if (rights & ZIPC_R_SEND) { if (--p->send_refs == 0) hup = true; }
+    if (rights & ZIPC_R_SEND) {
+        if (--p->send_refs == 0) hup = true;
+        /* Loader reply ports keep a kernel send ref, so "server vanished"
+         * shows up as a drop to 1 rather than 0. Wake the parked caller. */
+        else if (p->loader_waiting && p->send_refs == 1) hup = true;
+    }
     if (rights & ZIPC_R_RECV) {
         if (--p->recv_refs == 0) {
             hup = true;
@@ -470,6 +479,16 @@ static long op_poll(process_t *cur, zipc_proc_t *P, registers_t *regs, uint64_t 
     return wait_on(cur, P, regs, &poll_chan, timeout);
 }
 
+static bool zipc_name_allowed(process_t *cur, const char *name)
+{
+    /* System service names are privileged: only init or a JO_F_SERVER image may register them. */
+    bool system = !strncmp(name, "sys.", 4) || !strcmp(name, "elfd") || !strcmp(name, "vfs") || !strcmp(name, "init");
+    if (!system) return true;
+    if (cur->pid == 1) return true;
+    if (cur->exec_flags & (1ULL << 1)) return true; /* JO_F_SERVER */
+    return false;
+}
+
 static long op_register(process_t *cur, zipc_proc_t *P, zipc_t id, uint64_t uname)
 {
     char name[ZIPC_NAME_MAX];
@@ -478,7 +497,7 @@ static long op_register(process_t *cur, zipc_proc_t *P, zipc_t id, uint64_t unam
     zh_t *h = hget(P, id, ZIPC_R_RECV);
     if (!h) return -EBADF;
     if (h->port->name_idx) return -EBUSY;
-    /* policy hook: restrict e.g. "sys.*" names to trusted pids here */
+    if (!zipc_name_allowed(cur, name)) return -EPERM;
     int free_i = -1;
     for (int i = 0; i < MAX_NAMES; i++) {
         if (names[i].port) { if (!strcmp(names[i].name, name)) return -EEXIST; }
@@ -564,7 +583,7 @@ long zipc_syscall(registers_t *regs, uint64_t op, uint64_t a1, uint64_t a2, uint
     case ZIPC_OP_UNREGISTER: r = op_unregister(cur, a1); break;
     case ZIPC_OP_LOOKUP:     r = op_lookup(cur, P, a1); break;
     case ZIPC_OP_STAT:       r = op_stat(cur, P, (zipc_t)a1, a2); break;
-    default:                 r = -ENOSYS; break;
+    default:                 r = -ENOSYS; debugln("Unknown IPC Syscall: %zu", op); break;
     }
 
     if (r != ZIPC_BLOCK) {                        /* finished (ok or error): drop any restart state */
@@ -575,13 +594,160 @@ long zipc_syscall(registers_t *regs, uint64_t op, uint64_t a1, uint64_t a2, uint
     return r;
 }
 
+/* ---- kernel-initiated service call (ELF loader handoff) ---------------- */
+/* The kernel is not a process, so it borrows the caller's IPC state to do a
+ * zipc CALL to a named service. The caller is parked with the syscall
+ * rewound; on the retry zipc_loader_result() consumes the reply. */
+
+#define LOADER_RPC_TIMEOUT_MS  5000
+
+/* Locked helper: abandon an in-flight loader call (timeout, death, error).
+ * Queued replies still hold their own refs, so port_drop() is safe here. */
+static void loader_abort_locked(process_t *cur, zipc_proc_t *P)
+{
+    zport_t *rp = P->loader.rp;
+    if (!rp) return;
+    P->loader.rp = NULL;
+    rp->loader_waiting = false;
+    cur->wait_reason = WAIT_NONE;
+    cur->wait_channel = NULL;
+    memset(&P->pend, 0, sizeof P->pend);
+    port_drop(rp, ZIPC_R_SEND);            /* kernel's ref */
+}
+
+long zipc_loader_call(registers_t *regs, const char *name, uint64_t label,
+                      uint64_t w0, uint64_t w1,
+                      const uint8_t *data, uint32_t data_len)
+{
+    process_t *cur = current_process;
+    if (!cur) return -ESRCH;
+    if (data_len > ZIPC_MAX_DATA) return -EMSGSIZE;
+
+    uint64_t fl = spinlock_irq_save(&ipc_lock);
+    zipc_proc_t *P = proc_ipc(cur, true);
+    if (!P) { spinlock_irq_restore(&ipc_lock, fl); return -ENOMEM; }
+
+    /* Restart of an in-flight call: just re-park on the same reply port. */
+    if (P->loader.rp) {
+        long r = wait_on(cur, P, regs, P->loader.rp, LOADER_RPC_TIMEOUT_MS);
+        if (r != ZIPC_BLOCK) loader_abort_locked(cur, P);  /* timed out */
+        spinlock_irq_restore(&ipc_lock, fl);
+        return r;
+    }
+
+    int ni = -1;
+    for (int i = 0; i < MAX_NAMES; i++)
+        if (names[i].port && !strcmp(names[i].name, name)) { ni = i; break; }
+    if (ni < 0) { spinlock_irq_restore(&ipc_lock, fl); return -ENOENT; }
+
+    zport_t *rp = kzalloc(sizeof *rp);
+    kmsg_t *m = kzalloc(sizeof *m);
+    if (!rp || !m) {
+        if (rp) kfree(rp);
+        if (m) kfree(m);
+        spinlock_irq_restore(&ipc_lock, fl);
+        return -ENOMEM;
+    }
+
+    rp->qmax = 1;
+    rp->loader_waiting = true;
+    port_hold(rp, ZIPC_R_SEND);            /* kernel's own ref, held until reply */
+
+    if (data_len) {
+        m->data = kmalloc(data_len);
+        if (!m->data) {
+            port_drop(rp, ZIPC_R_SEND);
+            kfree(m);
+            spinlock_irq_restore(&ipc_lock, fl);
+            return -ENOMEM;
+        }
+        memcpy(m->data, data, data_len);
+    }
+    m->data_len = data_len;
+    m->label = label;
+    m->w[0] = w0;
+    m->w[1] = w1;
+    m->sender = cur->pid;
+    m->reply = rp;
+    port_hold(rp, ZIPC_R_SEND);            /* ref carried by the request message */
+
+    long r = enqueue(P, names[ni].port, m);
+    if (r) {
+        kmsg_free(m);                       /* also drops the message's reply ref */
+        port_drop(rp, ZIPC_R_SEND);         /* kernel's ref */
+        spinlock_irq_restore(&ipc_lock, fl);
+        return r;
+    }
+
+    P->loader.rp = rp;
+    memset(&P->pend, 0, sizeof P->pend);    /* fresh timeout window */
+    r = wait_on(cur, P, regs, rp, LOADER_RPC_TIMEOUT_MS);
+    if (r != ZIPC_BLOCK) loader_abort_locked(cur, P);      /* timed out */
+    spinlock_irq_restore(&ipc_lock, fl);
+    return r;
+}
+
+long zipc_loader_result(uint64_t *word, uint8_t *buf, uint32_t cap, uint32_t *len)
+{
+    process_t *cur = current_process;
+    if (!cur || !cur->ipc || !cur->ipc->loader.rp) return 0;
+
+    uint64_t fl = spinlock_irq_save(&ipc_lock);
+    zipc_proc_t *P = cur->ipc;
+    zport_t *rp = P->loader.rp;
+    long r = -EAGAIN;
+
+    if (rp->head) {
+        kmsg_t *m = rp->head;
+        rp->head = m->next;
+        if (!rp->head) rp->tail = NULL;
+        rp->qlen--;
+        if (word) {
+            word[0] = m->label;             /* 0 = success, negative = -errno */
+            word[1] = m->w[0];              /* spawn: pid / exec: staged handle */
+            word[2] = m->w[1];
+            word[3] = m->w[2];
+        }
+        uint32_t n = 0;
+        if (m->data_len) {
+            n = m->data_len < cap ? m->data_len : cap;
+            if (buf && n) memcpy(buf, m->data, n);
+        }
+        if (len) *len = n;
+        kmsg_free(m);                       /* request's reply ref was dropped on deliver */
+        loader_abort_locked(cur, P);        /* drops kernel ref; clears wait state */
+        r = 1;
+    } else if (rp->send_refs <= 1) {
+        /* Only our own send ref remains: the server died without replying. */
+        loader_abort_locked(cur, P);
+        r = -EPIPE;
+    }
+    spinlock_irq_restore(&ipc_lock, fl);
+    return r;
+}
+
 void zipc_process_exit(process_t *p)
 {
-    if (!p || !p->ipc) return;
+    if (!p) return;
     uint64_t fl = spinlock_irq_save(&ipc_lock);
+
+    /* Drop names owned by this process so services don't leak stale registry entries. */
+    for (int i = 0; i < MAX_NAMES; i++) {
+        if (names[i].port && names[i].owner == p->pid) {
+            unname(i);
+        }
+    }
+
     zipc_proc_t *P = p->ipc;
-    p->ipc = NULL;
-    for (int i = 0; i < MAX_HANDLES; i++) if (P->h[i].port) hclose(&P->h[i]);
+    if (P) {
+        if (P->loader.rp) {
+            zport_t *rp = P->loader.rp;
+            P->loader.rp = NULL;
+            port_drop(rp, ZIPC_R_SEND);
+        }
+        p->ipc = NULL;
+        for (int i = 0; i < MAX_HANDLES; i++) if (P->h[i].port) hclose(&P->h[i]);
+    }
     spinlock_irq_restore(&ipc_lock, fl);
-    kfree(P);
+    if (P) kfree(P);
 }

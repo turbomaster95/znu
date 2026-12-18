@@ -168,9 +168,11 @@ void kmain(void) {
     
     const char* init_argv[] = {"/bin/init", NULL};
     const char* init_envp[] = {"PATH=/bin", "TERM=linux", "HOME=/", NULL};
-    /* /bin/init may be a .jo (jell-o) or ELF image: sniff the magic */
+    /* /bin/init must be a jell-o (.jo) image (kernel no longer loads ELF). */
     process_t* init_proc = create_process_from_image((uint8_t*)init_node->data, init_node->size, (char**)init_argv, (char**)init_envp);
-    
+    if (!init_proc) {
+        panic("/bin/init could not be loaded (must be a .jo image; ELF needs /bin/elfd)");
+    }
     add_process(init_proc);
     init_proc->state = TASK_RUNNING;
     current_process = init_proc;

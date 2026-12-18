@@ -33,7 +33,8 @@ typedef enum {
     WAIT_NONE,
     WAIT_CHILD,
     WAIT_TTY,
-    WAIT_IPC
+    WAIT_IPC,
+    WAIT_SLEEP
 } process_wait_reason_t;
 
 #define MAX_PROCESSES 64
@@ -100,6 +101,9 @@ extern int process_count;
 registers_t* scheduler(registers_t* regs);
 void init_scheduler(void);
 int add_process(process_t* proc);
+
+/* ELF spawns are built by elfd; hand the new pid back to the real parent. */
+int proc_api_reparent(uint64_t pid, uint64_t parent_pid);
 
 int do_wait(int pid, int* status, bool* should_block);
 registers_t* do_exit(int code);

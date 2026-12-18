@@ -203,6 +203,11 @@ static void process_destroy(process_t* proc) {
 
     zipc_process_exit(proc);
 
+    /* Reap any half-built proc_* handles owned by this process (e.g. elfd
+     * crashing mid-load) so staged PML4s don't leak. */
+    extern void proc_api_process_exit(uint64_t pid);
+    proc_api_process_exit(proc->pid);
+
     process_close_files(proc);
 
     if (proc->kstack_top) {
@@ -239,7 +244,8 @@ static void adopt_children(process_t* proc) {
 }
 
 void sys_yield(void) {
-    __asm__ volatile("int $0x30");
+   // __asm__ volatile("int $0x30");
+   arch_yield();
 }
 
 void kernel_idle_loop(void) {
@@ -525,6 +531,8 @@ process_t* clone_process(process_t* src, registers_t* regs) {
     dst->brk_start = src->brk_start;
     dst->tls_base = src->tls_base;
     dst->tls_size = src->tls_size;
+    dst->exec_flags = src->exec_flags;
+    dst->ipc = NULL; /* zipc handles are not inherited across fork */
 
     dst->blocked_signals = src->blocked_signals;
 

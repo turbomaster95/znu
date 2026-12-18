@@ -1,4 +1,5 @@
 #include <stddef.h>
+#include <znu_syscalls.h>
 
 static inline size_t sys_write(int fd, const void* buf, size_t count) {
     size_t ret;
@@ -38,7 +39,7 @@ static inline size_t sys_shutdown(void) {
     __asm__ volatile (
         "syscall"
         : "=a"(ret)
-        : "a"(48)
+        : "a"(ZNU_SYS_shutdown)
         : "rcx", "r11", "memory"
     );
     return ret;
@@ -96,7 +97,7 @@ static inline void sys_exit(int status) {
 
 static inline int sys_spawn(const char* path, char** argv, char** envp) {
     int ret;
-    __asm__ volatile ("syscall" : "=a"(ret) : "a"(159), "D"(path), "S"(argv), "d"(envp) : "rcx", "r11", "memory");
+    __asm__ volatile ("syscall" : "=a"(ret) : "a"(ZNU_SYS_spawn), "D"(path), "S"(argv), "d"(envp) : "rcx", "r11", "memory");
     return ret;
 }
 

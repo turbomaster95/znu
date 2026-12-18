@@ -9,6 +9,7 @@ struct timezone;
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/times.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -117,6 +118,29 @@ pid_t fork(void) {
 
 pid_t vfork(void) {
     return fork();
+}
+
+int nanosleep(const struct timespec *req, struct timespec *rem) {
+    (void)rem;
+    long ret;
+    __asm__ volatile ("syscall" : "=a"(ret) : "a"(35), "D"(req), "S"(rem) : "rcx", "r11", "memory");
+    if (ret < 0) { errno = (int)-ret; return -1; }
+    return 0;
+}
+
+unsigned int sleep(unsigned int seconds) {
+    struct timespec req;
+    req.tv_sec = (time_t)seconds;
+    req.tv_nsec = 0;
+    if (nanosleep(&req, NULL) < 0) return (unsigned int)req.tv_sec;
+    return 0;
+}
+
+int usleep(unsigned int usec) {
+    struct timespec req;
+    req.tv_sec = usec / 1000000;
+    req.tv_nsec = (long)(usec % 1000000) * 1000L;
+    return nanosleep(&req, NULL);
 }
 
 pid_t getpid(void) {

@@ -52,6 +52,7 @@ int symlink(const char *target, const char *linkpath);
 int link(const char *oldpath, const char *newpath);
 unsigned int alarm(unsigned int seconds);
 unsigned int sleep(unsigned int seconds);
+int usleep(unsigned int usec);
 
 #define STDIN_FILENO 0
 #define STDOUT_FILENO 1

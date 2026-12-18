@@ -8,21 +8,20 @@ extern "C" {
 #include <stdint.h>
 #include <proc.h>
 
-/* Putting these functions here for easy access */
-void load_elf(uint8_t* elf_data);
-uint64_t* vmm_create_user_pml4(void);
-process_t* create_process_from_elf(uint8_t* elf_data, char** argv, char** envp);
-int process_populate_from_elf(process_t* proc, uint8_t* elf_data, char** argv, char** envp);
-
-/* jell-o (.jo) loader, lib/libc/elf/load.c */
-int image_is_jo(const void* data, uint64_t size); /* exposed wrapper around jo_is_image() */
+/* jell-o (.jo) loader - the only in-kernel executable loader.
+ * ELF loading is handled by the userspace elfd daemon (see DESIGNNOW.md). */
+int image_is_jo(const void* data, uint64_t size);
 int process_populate_from_jo(process_t* proc, const uint8_t* data, uint64_t size, char** argv, char** envp);
 process_t* create_process_from_jo(const uint8_t* data, uint64_t size, char** argv, char** envp);
 int replace_process_with_jo(process_t* proc, const uint8_t* data, uint64_t size, char** argv, char** envp, registers_t* regs);
 
-/* Magic-sniffing dispatchers: .jo -> jell-o loader, anything else -> ELF */
+/* Magic-sniffing dispatcher: .jo loads in-kernel; ELF returns NULL/-ENOEXEC. */
 process_t* create_process_from_image(const uint8_t* data, uint64_t size, char** argv, char** envp);
 int replace_process_with_image(process_t* proc, const uint8_t* data, uint64_t size, char** argv, char** envp, registers_t* regs);
+
+/* Legacy stub (boot uses jell-o). */
+void load_elf(uint8_t* elf_data);
+uint64_t* vmm_create_user_pml4(void);
 
 typedef uint16_t Elf32_Half;
 typedef uint16_t Elf64_Half;
@@ -84,6 +83,7 @@ typedef struct {
   Elf64_Half	e_shnum;
   Elf64_Half	e_shstrndx;
 } Elf64_Ehdr;
+
 
 #define EI_MAG0		0
 #define ELFMAG0		0x7f

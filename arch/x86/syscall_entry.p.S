@@ -82,17 +82,14 @@ syscall_entry:
     pop rax
 
     add rsp, 16             ; Skip int_no and err_code (2 * 8 bytes)
-    
-    pop rcx                 ; Pop saved RIP into rcx for sysret
-    add rsp, 8              ; Skip CS
-    pop r11                 ; Pop saved RFLAGS into r11 for sysret
-    pop rdi                 ; Pop saved User RSP into rdi temporarily
-    add rsp, 8              ; Skip SS
-    
-    mov rsp, rdi            ; Restore user stack pointer
-    
-    swapgs                  ; Swap back to user-space GS
-    o64 sysret              ; Return to Ring 3
+
+    ; Return via iretq so we can resume either ring 3 or ring 0 (idle/kthread).
+    ; sysret only works for ring 3 and was causing kernel RIPs to run in user mode.
+    test qword [rsp + 8], 3
+    jz .ret_kernel
+    swapgs
+.ret_kernel:
+    iretq
 
 .block_current_process:
     mov rdi, rsp

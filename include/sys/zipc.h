@@ -8,14 +8,15 @@
  *   call     send + one-shot reply capability + wait for reply (RPC in one syscall).
  *   name     a tiny registry to bootstrap: register("fs"), lookup("fs").
  *
- * One syscall (401) with an op code, so new ops never cost a syscall number.
+ * One syscall (ZNU_SYS_zipc = -1) with an op code, so new ops never cost a syscall number.
  * Negative return = -errno.  Timeouts: ZIPC_FOREVER (-1), ZIPC_NOWAIT (0), or ms.
  */
 #ifndef _SYS_ZIPC_H
 #define _SYS_ZIPC_H
 #include <stdint.h>
+#include <znu_syscalls.h>
 
-#define SYS_zipc            401
+#define SYS_zipc            ZNU_SYS_zipc
 #define ZIPC_ABI_VERSION    1
 
 enum zipc_op {

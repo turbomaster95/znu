@@ -1,6 +1,6 @@
 # copy the skeleton folder, edit it and rename the folder to your favorite name, then append it to this line.
-PROGS := hello ipcdemo poweroff test_shell ls shz fuzz ttytest evtest argt spin stackdump stackdump2
-# disabled, Makefiles kept: dahmon insmod skeleton dash
+PROGS := hello ipcdemo poweroff test_shell ls shz fuzz ttytest evtest argt spin stackdump stackdump2 dahmon elfd
+# disabled, Makefiles kept: insmod skeleton dash
 
 USER_FRAGMENT := 1
 srctree := $(abspath $(CURDIR)/..)
@@ -8,6 +8,10 @@ include $(srctree)/scripts/Makefile.user
 
 PROG_BINS := $(addprefix $(SYSROOT_BIN)/,$(PROGS))
 $(foreach p,$(PROGS),$(eval PROG_$(p)_DEPS := $(wildcard $(srctree)/user/$(p)/*.c $(srctree)/user/$(p)/*.h $(srctree)/user/$(p)/*.S)))
+
+# elfd is shipped as a .jo server image, so its build inputs include the
+# jell-o linker/encoder.
+PROG_elfd_EXTRA_DEPS := $(srctree)/scripts/jo.ld $(srctree)/scripts/mkjo.py
 
 PHONY := all clean
 all: $(PROG_BINS)

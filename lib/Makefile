@@ -22,6 +22,7 @@ obj-y += libc/
 CFLAGS_ff.o := -I$(srctree)/include
 obj-y += fatfs/source/ff.o
 obj-y += fatfs/source/ffunicode.o
+obj-y += csexp.o
 obj-y += uacpi/uacpi_lib.o
 obj-y += flanterm/flanterm_lib.o
 
@@ -30,5 +31,3 @@ $(obj)/uacpi/uacpi_lib.o: $(srctree)/scripts/uacpi.sh
 
 $(obj)/flanterm/flanterm_lib.o: $(srctree)/scripts/mkflanterm.sh
 	$(call if_changed,run_flanterm)
-
-obj-y += csexp.o

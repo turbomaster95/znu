@@ -17,6 +17,7 @@
 #include <entropy.h>
 #include <regs.h>
 #include <ipc.h>
+#include <znu_syscalls.h>
 
 extern void hcf(void);
 extern void enable_nx_bit(void);
@@ -351,25 +352,64 @@ int sys_fstat(int fd, struct stat* buf) {
     return 0;
 }
 
-int sys_spawn(const char* path, char** argv, char** envp) {
+/* Pack a loader request as: path\0 argv[]\0 \0 envp[]\0 \0 (<= ZIPC_MAX_DATA). */
+static uint32_t loader_pack_args(uint8_t *buf, uint32_t cap,
+                                 const char *path, char **argv, char **envp)
+{
+    uint32_t off = 0;
+#define LOADER_PUT(s) do {                                  \
+        size_t l_ = strlen(s) + 1;                          \
+        if ((uint64_t)off + l_ > cap) return 0;              \
+        memcpy(buf + off, (s), l_); off += (uint32_t)l_;     \
+    } while (0)
+    if (!path) return 0;
+    LOADER_PUT(path);
+    if (argv) for (int i = 0; argv[i]; i++) LOADER_PUT(argv[i]);
+    if (off + 1 > cap) return 0;
+    buf[off++] = 0;
+    if (envp) for (int i = 0; envp[i]; i++) LOADER_PUT(envp[i]);
+    if (off + 1 > cap) return 0;
+    buf[off++] = 0;
+    return off;
+#undef LOADER_PUT
+}
+
+int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
+    if (!current_process) return -1;
+
+    /* Re-entered after an elfd RPC blocked us? Consume the reply first. */
+    {
+        uint64_t word[4]; uint32_t rlen = 0;
+        long rr = zipc_loader_result(word, NULL, 0, &rlen);
+        if (rr == 1) {
+            if ((int64_t)word[0] < 0) return (long)(int64_t)word[0];
+            /* proc_start() parented the child to elfd; give it back so the
+             * original caller (usually init) can wait() for it. */
+            proc_api_reparent(word[1], current_process->pid);
+            return (long)word[1];                  /* new pid */
+        }
+        if (rr == -EAGAIN)
+            return zipc_loader_call(regs, "elfd", 0, 0, 0, NULL, 0); /* re-park, rewind rip */
+        if (rr < 0) return rr;
+    }
+
     if (!path || !is_user_addr((void*)path, 1)) return -1;
     stac();
     char kpath[256];
     size_t i;
     for (i = 0; i < 255; i++) {
-        if (!is_user_addr((void*)&path[i], 1)) return -1;
+        if (!is_user_addr((void*)&path[i], 1)) { clac(); return -1; }
         kpath[i] = path[i];
         if (kpath[i] == '\0') break;
     }
     kpath[i] = '\0';
- 
+
     vfs_node_t* node = vfs_path_to_node(kpath);
     if (!node || node->type != VFS_FILE) {
-        // debugerr("[sys] Failed to find executable at %s", kpath);
+        clac();
         return -1;
     }
- 
-    // Copy argv and envp to kernel space
+
     char** k_argv = NULL;
     if (argv && is_user_addr(argv, sizeof(char*))) {
         int argc = 0;
@@ -377,9 +417,8 @@ int sys_spawn(const char* path, char** argv, char** envp) {
         k_argv = kmalloc(sizeof(char*) * (argc + 1));
         for (int j = 0; j < argc; j++) {
             char* u_arg = argv[j];
-            char* k_arg = kmalloc(256); // Limit argument length
+            char* k_arg = kmalloc(256);
             int l;
-//	    debugln("DEBUG: Calculated argc: %d", argc);
             for (l = 0; l < 255; l++) {
                 if (!is_user_addr(&u_arg[l], 1)) break;
                 k_arg[l] = u_arg[l];
@@ -390,7 +429,7 @@ int sys_spawn(const char* path, char** argv, char** envp) {
         }
         k_argv[argc] = NULL;
     }
- 
+
     char** k_envp = NULL;
     if (envp && is_user_addr(envp, sizeof(char*))) {
         int envc = 0;
@@ -410,64 +449,47 @@ int sys_spawn(const char* path, char** argv, char** envp) {
         }
         k_envp[envc] = NULL;
     }
- 
-    uint8_t* elf_data = NULL;
-    //debugln("about to reach if node->mntpoint");
- 
-    bool allocated_elf = false;
+
+    uint8_t* image = NULL;
+    bool allocated = false;
     if (node->ops && node->ops->read) {
-       //debugln("[spawn] Node has driver ops. Reading from disk (Cluster: %d)\n", node->data);
-    
-       elf_data = kmalloc(node->size);
-       allocated_elf = true;
-       if (!elf_data) return -1;
- 
-       int read_bytes = node->ops->read(node, elf_data, node->size, 0);
-    
-       if (read_bytes <= 0) {
-          kfree(elf_data);
-          return -1;
-       }
- 
-       //debugln("[spawn] Read %d bytes from disk. Expected %d.\n", read_bytes, node->size);
- 
-       if (node->size > 0x1000) {
-          //debugln("[spawn] Data at 4KB offset: %02x %02x\n", elf_data[0x1000], elf_data[0x1001]);
-       }
+        image = kmalloc(node->size);
+        allocated = true;
+        if (!image) { clac(); return -1; }
+        int read_bytes = node->ops->read(node, image, node->size, 0);
+        if (read_bytes <= 0) { kfree(image); clac(); return -1; }
     } else {
-       //debugln("[spawn] No driver ops. Assuming RAM pointer: %p\n", node->data);
-       elf_data = (uint8_t*)node->data;
-    }
- 
-    /* Sniff magic, not extension: .jo goes to the jell-o loader, ELF as before */
-    process_t* proc = create_process_from_image(elf_data, node->size, k_argv, k_envp);
- 
-    /* Free the image buffer exactly once, and only if we allocated it
-     * (the RAM-pointer path points into the initramfs/driver buffer). The
-     * old code could kfree twice (is_mountpoint && allocated_elf). */
-    if (allocated_elf && elf_data) {
-        kfree(elf_data);
+        image = (uint8_t*)node->data;
     }
 
-
-    if (k_argv) {
-//        for (int j = 0; k_argv[j]; j++) kfree(k_argv[j]);
-//        kfree(k_argv);
+    /* Only jell-o images are spawned in-kernel. ELF is delegated to /bin/elfd. */
+    extern int image_is_jo(const void *data, uint64_t size);
+    extern process_t* create_process_from_jo(const uint8_t* data, uint64_t size, char** argv, char** envp);
+    process_t* proc = NULL;
+    if (image_is_jo(image, node->size)) {
+        proc = create_process_from_jo(image, node->size, k_argv, k_envp);
+    } else {
+        uint8_t blob[ZIPC_MAX_DATA];
+        uint32_t blen = loader_pack_args(blob, sizeof blob, kpath, k_argv, k_envp);
+        long r = -E2BIG;
+        if (blen) {
+            p_info("spawn", "ELF %s -> /bin/elfd", kpath);
+            r = zipc_loader_call(regs, "elfd", ELFD_SPAWN,
+                                 current_process->pid, 0, blob, blen);
+        }
+        if (allocated && image) kfree(image);
+        if (k_argv) { for (int j=0; k_argv[j]; j++) kfree(k_argv[j]); kfree(k_argv); }
+        if (k_envp) { for (int j=0; k_envp[j]; j++) kfree(k_envp[j]); kfree(k_envp); }
+        clac();
+        return r;                              /* ZIPC_BLOCK parks the caller */
     }
 
-    if (k_envp) {
-//        for (int j = 0; k_envp[j]; j++) kfree(k_envp[j]);
-//        kfree(k_envp);
-    }
- 
-    if (!proc) {
-        debugerr("[sys] Failed to create process from ELF for %s", kpath);
-        return -1;
-    }
- 
-    if (current_process) {
-        proc->parent_pid = current_process->pid;
-    }
+    if (allocated && image) kfree(image);
+    if (k_argv) { for (int j=0; k_argv[j]; j++) kfree(k_argv[j]); kfree(k_argv); }
+    if (k_envp) { for (int j=0; k_envp[j]; j++) kfree(k_envp[j]); kfree(k_envp); }
+
+    if (!proc) { clac(); return -1; }
+    if (current_process) proc->parent_pid = current_process->pid;
     add_process(proc);
     clac();
     return (int)proc->pid;
@@ -535,6 +557,27 @@ long sys_fork(registers_t* regs) {
 long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
     if (!current_process) return -1;
 
+    /* Re-entered after the elfd RPC parked us? elfd replies with a staged
+     * proc handle; commit it over this process and jump to the new entry. */
+    {
+        uint64_t word[4]; uint32_t rlen = 0;
+        long rr = zipc_loader_result(word, NULL, 0, &rlen);
+        if (rr == 1) {
+            if ((int64_t)word[0] < 0) return (long)(int64_t)word[0];
+            extern long proc_api_commit_handle(int handle, registers_t *regs);
+            long cr = proc_api_commit_handle((int)word[1], regs);
+            if (cr < 0) return cr;
+            vmm_switch(current_process->pml4);
+            regs->rip = current_process->entry;
+            regs->rsp = current_process->stack_top;
+            regs->rax = 0;
+            return 0;
+        }
+        if (rr == -EAGAIN)
+            return zipc_loader_call(regs, "elfd", 0, 0, 0, NULL, 0); /* re-park, rewind rip */
+        if (rr < 0) return rr;
+    }
+
     // --- FIX 1: stac() around user memory reads ---
     stac();
     char kpath[256];
@@ -557,12 +600,12 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
         return -ENOENT;
     }
 
-    uint8_t* elf_buffer = kmalloc(node->size);
-    if (!elf_buffer) return -ENOMEM;
+    uint8_t* image = kmalloc(node->size);
+    if (!image) return -ENOMEM;
 
-    int bytes_read = vfs_read(node, elf_buffer, node->size, 0);
+    int bytes_read = vfs_read(node, image, node->size, 0);
     if (bytes_read != (int)node->size) {
-        kfree(elf_buffer);
+        kfree(image);
         return -EIO;
     }
 
@@ -611,12 +654,30 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
         clac();
     }
 
-    // --- Replace the process image (sniff magic: .jo vs ELF) ---
-    extern int replace_process_with_image(process_t* proc, const uint8_t* data, uint64_t size,
-                                          char** argv, char** envp, registers_t* regs);
-    int result = replace_process_with_image(current_process, elf_buffer, node->size, k_argv, k_envp, regs);
+    /* Only jell-o images are loaded in-kernel. ELF is handled by the userspace elfd. */
+    extern int image_is_jo(const void *data, uint64_t size);
+    extern int replace_process_with_jo(process_t *proc, const uint8_t *data, uint64_t size,
+                                       char **argv, char **envp, registers_t *regs);
+    if (!image_is_jo(image, node->size)) {
+        uint8_t blob[ZIPC_MAX_DATA];
+        uint32_t blen = loader_pack_args(blob, sizeof blob, kpath, k_argv, k_envp);
+        long r = -E2BIG;
+        if (blen) {
+            p_info("sys", "PID %d ELF %s -> /bin/elfd", current_process->pid, kpath);
+            r = zipc_loader_call(regs, "elfd", ELFD_EXEC,
+                                 current_process->pid, 0, blob, blen);
+        }
+        kfree(image);
+        if (k_argv) { for (int j=0; k_argv[j]; j++) kfree(k_argv[j]); kfree(k_argv); }
+        if (k_envp) { for (int j=0; k_envp[j]; j++) kfree(k_envp[j]); kfree(k_envp); }
+        return r;                              /* ZIPC_BLOCK parks the caller */
+    }
 
-    kfree(elf_buffer);
+    int result = replace_process_with_jo(current_process, image, node->size, k_argv, k_envp, regs);
+
+    kfree(image);
+    if (k_argv) { for (int j=0; k_argv[j]; j++) kfree(k_argv[j]); kfree(k_argv); }
+    if (k_envp) { for (int j=0; k_envp[j]; j++) kfree(k_envp[j]); kfree(k_envp); }
     if (result < 0) return result;
 
     vmm_switch(current_process->pml4);
@@ -776,7 +837,7 @@ uint64_t syscall_handler(registers_t* regs) {
     // debugln("kstack_top=0x%lx RSP=0x%lx depth=%lu",
      //   current_process->kstack_top, (uint64_t)__builtin_frame_address(0),
        // current_process->kstack_top - (uint64_t)__builtin_frame_address(0));   
-    uint64_t num = regs->rax;
+    int64_t num = (int64_t)regs->rax;
     uint64_t arg1 = regs->rdi;
     uint64_t arg2 = regs->rsi;
     uint64_t arg3 = regs->rdx;
@@ -827,7 +888,7 @@ uint64_t syscall_handler(registers_t* regs) {
                  regs->rax = (uint64_t)-1;
             } else {
                  uint32_t low = (uint32_t)arg1;
-                 uint32_t high = (uint32_t)(arg1 >> 32);                   
+                 uint32_t high = (uint32_t)(arg1 >> 32);
                  wrmsr(MSR_FS_BASE, low, high);
                  regs->rax = 0; // Return SUCCESS (0) to musl
             }
@@ -837,7 +898,7 @@ uint64_t syscall_handler(registers_t* regs) {
                // Optional: current_process->set_child_tid = (int *)arg1;
             }
 
-            regs->rax = (uint64_t)current_process->pid; 
+            regs->rax = (uint64_t)current_process->pid;
 	    return (uint64_t)regs;
 	case 20: {
             int fd = (int)arg1;
@@ -865,12 +926,18 @@ uint64_t syscall_handler(registers_t* regs) {
         case 57: // fork
             regs->rax = (uint64_t)sys_fork(regs);
             return (uint64_t)regs;
-        case 59: // execve
-            regs->rax = (uint64_t)sys_execve((const char*)arg1, (char**)arg2, (char**)arg3, regs);
+        case 59: { // execve
+            long r = sys_execve((const char*)arg1, (char**)arg2, (char**)arg3, regs);
+            if (r == ZIPC_BLOCK) return 1;     /* parked; syscall restarts on reply */
+            regs->rax = (uint64_t)r;
             return (uint64_t)regs;
-        case 159: // spawn
-            regs->rax = (uint64_t)sys_spawn((const char*)arg1, (char**)arg2, (char**)arg3);
+        }
+        case ZNU_SYS_spawn: { // spawn (znu)
+            long r = sys_spawn((const char*)arg1, (char**)arg2, (char**)arg3, regs);
+            if (r == ZIPC_BLOCK) return 1;     /* parked; syscall restarts on reply */
+            regs->rax = (uint64_t)r;
             return (uint64_t)regs;
+        }
         case 217: // getdents64
             regs->rax = (uint64_t)sys_getdents((int)arg1, (void*)arg2, (size_t)arg3);
             return (uint64_t)regs;
@@ -933,9 +1000,47 @@ uint64_t syscall_handler(registers_t* regs) {
 	    regs->rax = 0;
 	    return (uint64_t)regs;
 
-	case 35: // nanosleep
-	    regs->rax = 0;
-	    return (uint64_t)regs;
+	case 35: { // nanosleep
+	    struct timespec { long tv_sec; long tv_nsec; };
+	    if (!current_process) { regs->rax = 0; return (uint64_t)regs; }
+
+	    /* Restart after sleep: marker means we already slept. */
+	    if (current_process->wait_reason == WAIT_SLEEP && current_process->wait_channel == (void*)&current_process->sleep_deadline) {
+	        current_process->wait_reason = WAIT_NONE;
+	        current_process->wait_channel = NULL;
+	        current_process->sleep_deadline = 0;
+	        regs->rax = 0;
+	        return (uint64_t)regs;
+	    }
+
+	    struct timespec req;
+	    if (!arg1 || !is_user_addr((void*)arg1, sizeof(req))) {
+	        regs->rax = (uint64_t)-EFAULT;
+	        return (uint64_t)regs;
+	    }
+	    stac();
+	    memcpy(&req, (void*)arg1, sizeof(req));
+	    if (arg2 && is_user_addr((void*)arg2, sizeof(req))) {
+	        struct timespec rem = {0, 0};
+	        memcpy((void*)arg2, &rem, sizeof(rem));
+	    }
+	    clac();
+	    if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000L) {
+	        regs->rax = (uint64_t)-EINVAL;
+	        return (uint64_t)regs;
+	    }
+	    uint64_t ms = (uint64_t)req.tv_sec * 1000ULL + (uint64_t)req.tv_nsec / 1000000ULL;
+	    if (ms == 0 && (req.tv_sec != 0 || req.tv_nsec != 0)) ms = 1;
+	    if (ms == 0) { regs->rax = 0; return (uint64_t)regs; }
+
+	    extern uint64_t get_timer_ticks(void);
+	    current_process->sleep_deadline = get_timer_ticks() + ms;
+	    current_process->state = TASK_SLEEPING;
+	    current_process->wait_reason = WAIT_SLEEP;
+	    current_process->wait_channel = (void*)&current_process->sleep_deadline;
+	    regs->rip -= 2; /* restart syscall instruction on wake */
+	    return 1; /* block */
+	}
 
 	case 302: // prlimit64
 	    regs->rax = 0;
@@ -977,13 +1082,13 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = 0;
             return (uint64_t)regs;
         
-        case 48: // shutdown
+        case ZNU_SYS_shutdown: // shutdown (znu; Linux 48 is signalfd4)
             p_info("sys", "\n\nShutdown called from user process\n\n");
             kernel_shutdown();
             regs->rax = 0;
             return (uint64_t)regs;
 
-	case 401: { // zipc: native IPC (see Documentation/ipc.md)
+	case ZNU_SYS_zipc: { // zipc (znu): native IPC (see Documentation/ipc.md)
             long r = zipc_syscall(regs, arg1, arg2, arg3, arg4, arg5);
             if (r == ZIPC_BLOCK)
                 return 1;                       // parked; syscall restarts on wake
@@ -991,12 +1096,54 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
 	}
 
-	case 400: // sys_zfilt
+	/* proc_*: userspace loader/process-construction syscalls (elfd) */
+	case ZNU_SYS_proc_new: { /* proc_new() -> handle */
+	    extern long sys_proc_new(void);
+	    regs->rax = (uint64_t)sys_proc_new();
+	    return (uint64_t)regs;
+	}
+	case ZNU_SYS_proc_map: { /* proc_map(h, uva, len, prot, src, src_len) */
+	    extern long sys_proc_map(int, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+	    regs->rax = (uint64_t)sys_proc_map((int)arg1, arg2, arg3, arg4, arg5, regs->r9);
+	    return (uint64_t)regs;
+	}
+	case ZNU_SYS_proc_protect: { /* proc_protect(handle, uva, len, prot) */
+	    extern long sys_proc_protect(int, uint64_t, uint64_t, uint64_t);
+	    regs->rax = (uint64_t)sys_proc_protect((int)arg1, arg2, arg3, arg4);
+	    return (uint64_t)regs;
+	}
+	case ZNU_SYS_proc_set_tls: { /* proc_set_tls(handle, base) */
+	    extern long sys_proc_set_tls(int, uint64_t);
+	    regs->rax = (uint64_t)sys_proc_set_tls((int)arg1, arg2);
+	    return (uint64_t)regs;
+	}
+	case ZNU_SYS_proc_set_meta: { /* proc_set_meta(handle, entry, rsp, brk_start) */
+	    extern long sys_proc_set_meta(int, uint64_t, uint64_t, uint64_t);
+	    regs->rax = (uint64_t)sys_proc_set_meta((int)arg1, arg2, arg3, arg4);
+	    return (uint64_t)regs;
+	}
+	case ZNU_SYS_proc_start: { /* proc_start(handle) -> pid */
+	    extern long sys_proc_start(int);
+	    regs->rax = (uint64_t)sys_proc_start((int)arg1);
+	    return (uint64_t)regs;
+	}
+	case ZNU_SYS_proc_exec_commit: { /* proc_exec_commit(handle) -> replaces current process image */
+	    extern long sys_proc_exec_commit(int, registers_t*);
+	    regs->rax = (uint64_t)sys_proc_exec_commit((int)arg1, regs);
+	    return (uint64_t)regs;
+	}
+	case ZNU_SYS_proc_destroy: { /* proc_destroy(handle) */
+	    extern long sys_proc_destroy(int);
+	    regs->rax = (uint64_t)sys_proc_destroy((int)arg1);
+	    return (uint64_t)regs;
+	}
+
+	case ZNU_SYS_zfilt: // sys_zfilt (znu)
             regs->rax = (uint64_t)sys_zfilt((const void*)arg1, (size_t)arg2, (struct zfilt_result*)arg3);
     	    return (uint64_t)regs;
 
         default:
-	    p_warn("sys", "unsupported syscall: %i", num);
+	    p_warn("sys", "unsupported syscall: %ld", (long)num);
             regs->rax = (uint64_t)-ENOSYS;
             return (uint64_t)regs;
     }
