@@ -59,7 +59,6 @@ void x86_64_gs_init(uintptr_t kernel_stack_top) {
     wrmsr(MSR_GS_BASE, (uint32_t)addr, (uint32_t)(addr >> 32));
     wrmsr(MSR_KERNEL_GS_BASE, (uint32_t)addr, (uint32_t)(addr >> 32)); 
 
-    p_debug("sys", "GS Shadow initialized to %p", (void*)addr);
 }
 
 void gs_init(uintptr_t kernel_stack_top) {
@@ -315,8 +314,8 @@ int sys_stat(const char* path, struct stat* buf) {
     }
     kpath[i] = '\0';
 
-    p_debug("sys", "stat path: %s", kpath);    vfs_node_t* node = vfs_path_to_node(kpath);
-    p_debug("sys", "stat: %s", kpath);    if (!node) return -1;
+    vfs_node_t* node = vfs_path_to_node(kpath);
+    if (!node) return -1;
 
     struct stat kstat;
     memset(&kstat, 0, sizeof(kstat));
@@ -381,22 +380,17 @@ int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
     {
         uint64_t word[4]; uint32_t rlen = 0;
         long rr = zipc_loader_result(word, NULL, 0, &rlen);
-        p_debug("sys", "sys_spawn: re-entry, zipc_loader_result rr=%ld", rr);
         if (rr == 1) {
-            if ((int64_t)word[0] < 0) { p_debug("sys", "sys_spawn: re-entry reply error word[0]=%llu", (unsigned long long)word[0]); return (long)(int64_t)word[0]; }
+            if ((int64_t)word[0] < 0) return (long)(int64_t)word[0];
             /* proc_start() parented the child to elfd; give it back so the
              * original caller (usually init) can wait() for it. */
-            p_debug("sys", "sys_spawn: re-entry success, word[1]=%llu, reparenting to pid=%d", (unsigned long long)word[1], (int)current_process->pid);
             proc_api_reparent(word[1], current_process->pid);
-            p_debug("sys", "sys_spawn: re-entry returning pid=%llu", (unsigned long long)word[1]);
             return (long)word[1];                  /* new pid */
         }
         if (rr == -EAGAIN) {
-            p_debug("sys", "sys_spawn: re-entry rr=-EAGAIN, re-parking on loader.rp");
             return zipc_loader_call(regs, "elfd", 0, 0, 0, NULL, 0); /* re-park, rewind rip */
         }
-        if (rr < 0) { p_debug("sys", "sys_spawn: re-entry rr=%ld < 0, returning", rr); return rr; }
-        p_debug("sys", "sys_spawn: re-entry rr=%ld (unexpected), falling through", rr);
+        if (rr < 0) return rr;
     }
 
     if (!path || !is_user_addr((void*)path, 1)) return -1;
@@ -410,12 +404,10 @@ int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
     }
     kpath[i] = '\0';
 
-    p_debug("sys", "sys_spawn: spawning path='%s'", kpath);
 
     vfs_node_t* node = vfs_path_to_node(kpath);
     if (!node || node->type != VFS_FILE) {
         clac();
-        p_debug("sys", "sys_spawn: path '%s' not found or not a file", kpath);
         return -1;
     }
 
@@ -482,16 +474,13 @@ int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
         uint32_t blen = loader_pack_args(blob, sizeof blob, kpath, k_argv, k_envp);
         long r = -E2BIG;
         if (blen) {
-            p_debug("sys", "sys_spawn: about to zipc_loader_call for ELF '%s'", kpath);
             r = zipc_loader_call(regs, "elfd", ELFD_SPAWN,
                                  current_process->pid, 0, blob, blen);
-            p_debug("sys", "sys_spawn: zipc_loader_call returned %ld (ZIPC_BLOCK=%ld)", r, ZIPC_BLOCK);
         }
         if (allocated && image) kfree(image);
         if (k_argv) { for (int j=0; k_argv[j]; j++) kfree(k_argv[j]); kfree(k_argv); }
         if (k_envp) { for (int j=0; k_envp[j]; j++) kfree(k_envp[j]); kfree(k_envp); }
         clac();
-        p_debug("sys", "sys_spawn: ELF delegate returning r=%ld", r);
         return r;                              /* ZIPC_BLOCK parks the caller */
     }
 
@@ -499,10 +488,9 @@ int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
     if (k_argv) { for (int j=0; k_argv[j]; j++) kfree(k_argv[j]); kfree(k_argv); }
     if (k_envp) { for (int j=0; k_envp[j]; j++) kfree(k_envp[j]); kfree(k_envp); }
 
-    if (!proc) { p_debug("sys", "sys_spawn: !proc, returning -1"); clac(); return -1; }
+    if (!proc) { clac(); return -1; }
     if (current_process) proc->parent_pid = current_process->pid;
     add_process(proc);
-    p_debug("sys", "sys_spawn: JO path returning pid=%d", (int)proc->pid);
     clac();
     return (int)proc->pid;
 }
@@ -552,8 +540,6 @@ void* sys_mmap(void* addr, size_t len, int prot, int flags, int fd, uint64_t off
 long sys_fork(registers_t* regs) {
     if (!current_process) return -1;
 
-    p_debug("fork", "Forking! Parent RIP: %p", regs->rip);
-    p_debug("debug", "Cloning process at %p", current_process);
 
     extern process_t* clone_process(process_t* src, registers_t* regs);
     process_t* child = clone_process(current_process, regs);
@@ -737,7 +723,6 @@ uint64_t sys_mount(uint64_t source_ptr, uint64_t target_ptr, uint64_t fstype_ptr
         return -EINVAL;
     }
 
-    p_debug("sys", "mount: dev=%s, path=%s, type=%s", source, target, fstype);
 
     if (!vfs_mount(source, fstype, target)) {
         enable_smap();
@@ -772,7 +757,6 @@ long sys_sigreturn(registers_t* regs) {
 }
 
 long sys_arch_prctl(int code, unsigned long addr) {
-    p_debug("sys_arch_prctl", "code: 0x%x, addr: %p", code, (void*)addr);
     
     if (code == ARCH_SET_FS) {
         if (!is_user_addr((void*)addr, 1)) {

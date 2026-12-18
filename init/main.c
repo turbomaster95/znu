@@ -126,14 +126,10 @@ void try_spawn_program(const char *line) {
         char *path_copy = strdup(path);
         args[0] = path_copy;
 
-        printf("DEBUG: Spawning '%s' with arg[1]: '%s'\n", args[0], args[1] ? args[1] : "NULL");
         pid = sys_spawn(args[0], args, NULL);
-        printf("DEBUG: sys_spawn('%s') returned %d\n", args[0], pid);
 
         if (pid >= 0) {
-            printf("DEBUG: sys_wait(%d, NULL)\n", pid);
             sys_wait(pid, NULL);
-            printf("DEBUG: sys_wait(%d) done\n", pid);
             free(path_copy);
             break;
         }
