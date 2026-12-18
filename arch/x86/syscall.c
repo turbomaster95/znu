@@ -473,7 +473,6 @@ int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
         uint32_t blen = loader_pack_args(blob, sizeof blob, kpath, k_argv, k_envp);
         long r = -E2BIG;
         if (blen) {
-            p_info("spawn", "ELF %s -> /bin/elfd", kpath);
             r = zipc_loader_call(regs, "elfd", ELFD_SPAWN,
                                  current_process->pid, 0, blob, blen);
         }

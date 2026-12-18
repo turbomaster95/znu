@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <zipc.h>
 #include <znu_syscalls.h>
 
@@ -75,8 +76,10 @@ static int handle(void *ctx, const struct zipc_msg *req, struct zipc_msg *rep)
             free(argv);
             free(envp);
         } else {
-            result = -7; /* -E2BIG */
+            result = -7;
         }
+    } else {
+        printf("elfd: invalid request\n");
     }
 
     rep->label = (uint64_t)result;
@@ -87,6 +90,19 @@ static int handle(void *ctx, const struct zipc_msg *req, struct zipc_msg *rep)
 
 int main(void)
 {
+    /* Daemonize: fork and let parent exit so zinit can continue. */
+    pid_t pid = fork();
+    if (pid < 0) {
+        printf("elfd: fork failed\n");
+        return 1;
+    }
+    if (pid != 0) {
+        printf("elfd: ready (ELF loader service), daemon pid=%d\n", pid);
+        return 0;
+    }
+
+    printf("elfd: daemon started (pid=%d)\n", getpid());
+
     long port = zipc_port();
     if (port < 0) {
         printf("elfd: zipc_port failed (%ld)\n", port);
@@ -96,7 +112,7 @@ int main(void)
         printf("elfd: failed to register name\n");
         return 1;
     }
-    printf("elfd: ready (ELF loader service)\n");
+    printf("elfd: registered port\n");
 
     static char buf[ZIPC_MAX_DATA];
     zipc_serve((zipc_t)port, handle, NULL, buf, sizeof buf);

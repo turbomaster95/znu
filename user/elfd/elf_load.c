@@ -72,35 +72,40 @@ typedef struct {
     (sp) -= 8; *(uint64_t*)((buf) + (sp)) = (uint64_t)(t); \
 } while (0)
 
+
 static uint8_t *read_whole_file(const char *path, uint64_t *size_out)
 {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;
 
     struct stat st;
-    uint64_t cap = 4096;
-    if (fstat(fd, &st) == 0 && st.st_size > 0)
-        cap = (uint64_t)st.st_size + 16;
+    if (fstat(fd, &st) < 0 || st.st_size <= 0) {
+        close(fd);
+        return NULL;
+    }
 
-    uint8_t *buf = malloc(cap);
-    if (!buf) { close(fd); return NULL; }
+    uint64_t cap = (uint64_t)st.st_size;
+    uint8_t *buf = malloc((size_t)cap);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
 
     uint64_t len = 0;
-    for (;;) {
-        if (len + 4096 > cap) {
-            uint64_t ncap = cap * 2;
-            uint8_t *nb = realloc(buf, ncap);
-            if (!nb) { free(buf); close(fd); return NULL; }
-            buf = nb; cap = ncap;
-        }
-        long n = read(fd, buf + len, 4096);
-        if (n <= 0) break;
+    while (len < cap) {
+        uint64_t remaining = cap - len;
+        size_t chunk = remaining < 4096 ? (size_t)remaining : 4096;
+        long n = read(fd, buf + len, chunk);
+        if (n < 0) { free(buf); close(fd); return NULL; }
+        if (n == 0) break;
         len += (uint64_t)n;
     }
+
     close(fd);
     *size_out = len;
     return buf;
 }
+
 
 static void push_bytes(uint8_t *buf, uintptr_t *sp, const void *src, size_t n)
 {
@@ -123,7 +128,10 @@ static uintptr_t build_stack(int h, char **argv, char **envp,
 {
     enum { BUFSIZE = 32768 };
     uint8_t *buf = malloc(BUFSIZE);
-    if (!buf) return 0;
+    if (!buf) {
+        printf("elfd: build_stack malloc failed\n");
+        return 0;
+    }
     uintptr_t sp = BUFSIZE;
 
     int argc = 0, envc = 0;
@@ -132,7 +140,7 @@ static uintptr_t build_stack(int h, char **argv, char **envp,
 
     uint64_t *uenvp = malloc(sizeof(uint64_t) * (envc + 1));
     uint64_t *uargv = malloc(sizeof(uint64_t) * (argc + 1));
-    if (!uenvp || !uargv) { free(buf); free(uenvp); free(uargv); return 0; }
+    if (!uenvp || !uargv) { free(buf); free(uenvp); free(uargv); printf("elfd: build_stack uargv malloc failed\n"); return 0; }
 
     for (int i = envc - 1; i >= 0; i--) {
         size_t len = strlen(envp[i]) + 1;
@@ -197,11 +205,12 @@ static uintptr_t build_stack(int h, char **argv, char **envp,
     uint64_t bytes = BUFSIZE - sp;
 
     if (proc_map(h, STACK_BASE, (uint64_t)STACK_PAGES * 4096,
-                 PROC_PROT_READ | PROC_PROT_WRITE, NULL, 0) < 0)
+                 PROC_PROT_READ | PROC_PROT_WRITE, NULL, 0) < 0) {
         rsp = 0;
-    else if (proc_map(h, rsp, bytes, PROC_PROT_READ | PROC_PROT_WRITE,
-                      buf + sp, bytes) < 0)
+    } else if (proc_map(h, rsp, bytes, PROC_PROT_READ | PROC_PROT_WRITE,
+                      buf + sp, bytes) < 0) {
         rsp = 0;
+    }
 
     free(uenvp); free(uargv); free(buf);
     return (uintptr_t)rsp;
@@ -218,26 +227,38 @@ int elfd_load_elf(const char *path, char **argv, char **envp,
 {
     uint64_t size = 0;
     uint8_t *data = read_whole_file(path, &size);
-    if (!data) return -ENOENT;
+    if (!data) {
+        printf("elfd: read_whole_file failed\n");
+        return -ENOENT;
+    }
 
     int ret = -ENOEXEC;
     int h = -1;
 
-    if (size < sizeof(Ehdr)) goto done;
+    if (size < sizeof(Ehdr)) {
+        goto done;
+    }
     Ehdr *eh = (Ehdr *)data;
     if (memcmp(eh->e_ident, "\177ELF", 4) || eh->e_ident[4] != 2 ||
         eh->e_machine != EM_X86_64 ||
-        (eh->e_type != ET_EXEC && eh->e_type != ET_DYN))
+        (eh->e_type != ET_EXEC && eh->e_type != ET_DYN)) {
         goto done;
-    if (!eh->e_phnum || eh->e_phentsize < sizeof(Phdr)) goto done;
+    }
+    if (!eh->e_phnum || eh->e_phentsize < sizeof(Phdr)) {
+        goto done;
+    }
 
     Phdr *ph = (Phdr *)(data + eh->e_phoff);
-    if ((uint64_t)eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize > size)
+    if ((uint64_t)eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize > size) {
         goto done;
+    }
 
     uint64_t bias = (eh->e_type == ET_DYN) ? 0x0000555555540000ULL : 0;
     h = proc_new();
-    if (h < 0) { ret = h; goto done; }
+    if (h < 0) { 
+        ret = h; 
+        goto done; 
+    }
 
     uint64_t relro_start = 0, relro_end = 0;
     uint64_t tls_off = 0, tls_filesz = 0, tls_memsz = 0;
@@ -256,8 +277,9 @@ int elfd_load_elf(const char *path, char **argv, char **envp,
             continue;
         }
         if (p->p_type != PT_LOAD) continue;
-        if (p->p_filesz > p->p_memsz || p->p_offset + p->p_filesz > size)
+        if (p->p_filesz > p->p_memsz || p->p_offset + p->p_filesz > size) {
             goto fail;
+        }
 
         uint64_t prot = PROC_PROT_READ;
         if (p->p_flags & PF_W) prot |= PROC_PROT_WRITE;
@@ -267,33 +289,42 @@ int elfd_load_elf(const char *path, char **argv, char **envp,
         uint64_t map_start = vaddr & ~0xFFFULL;
         uint64_t map_len = ((vaddr + p->p_memsz + 0xFFFULL) & ~0xFFFULL) - map_start;
 
-        if (proc_map(h, map_start, map_len, prot, NULL, 0) < 0) goto fail;
+        if (proc_map(h, map_start, map_len, prot, NULL, 0) < 0) {
+            goto fail;
+        }
         if (p->p_filesz &&
             proc_map(h, vaddr, p->p_filesz, prot, data + p->p_offset,
-                     p->p_filesz) < 0)
+                     p->p_filesz) < 0) {
             goto fail;
+        }
     }
 
     if (relro_end > relro_start &&
         proc_protect(h, relro_start, relro_end - relro_start,
-                     PROC_PROT_READ) < 0)
+                     PROC_PROT_READ) < 0) {
         goto fail;
+    }
 
     if (tls_memsz) {
         uint64_t total = (tls_memsz + 16 + 0xFFFULL) & ~0xFFFULL;
         if (proc_map(h, TLS_BASE, total, PROC_PROT_READ | PROC_PROT_WRITE,
-                     NULL, 0) < 0)
+                     NULL, 0) < 0) {
             goto fail;
+        }
         if (tls_filesz &&
             proc_map(h, TLS_BASE, tls_filesz, PROC_PROT_READ | PROC_PROT_WRITE,
-                     data + tls_off, tls_filesz) < 0)
+                     data + tls_off, tls_filesz) < 0) {
             goto fail;
+        }
         uint64_t tcb = TLS_BASE + ((tls_memsz + 7) & ~7ULL);
         uint64_t self[2] = { tcb, 0 };
         if (proc_map(h, tcb, 16, PROC_PROT_READ | PROC_PROT_WRITE,
-                     self, 16) < 0)
+                     self, 16) < 0) {
             goto fail;
-        if (proc_set_tls(h, tcb) < 0) goto fail;
+        }
+        if (proc_set_tls(h, tcb) < 0) {
+            goto fail;
+        }
     }
 
     uintptr_t rsp = build_stack(h, argv, envp,
@@ -301,7 +332,9 @@ int elfd_load_elf(const char *path, char **argv, char **envp,
                                 bias + eh->e_phoff,
                                 eh->e_phentsize, eh->e_phnum,
                                 (argv && argv[0]) ? argv[0] : path);
-    if (!rsp) goto fail;
+    if (!rsp) {
+        goto fail;
+    }
 
     uint64_t brk = 0;
     for (int i = 0; i < eh->e_phnum; i++) {
@@ -313,21 +346,27 @@ int elfd_load_elf(const char *path, char **argv, char **envp,
     }
     brk = (brk + 0xFFFULL) & ~0xFFFULL;
 
-    if (proc_set_meta(h, bias + eh->e_entry, (uint64_t)rsp, brk) < 0)
+    if (proc_set_meta(h, bias + eh->e_entry, (uint64_t)rsp, brk) < 0) {
         goto fail;
+    }
 
     if (for_exec) {
         *out = (uint64_t)h;          /* kernel commits this handle */
     } else {
         long pid = proc_start(h);
-        if (pid < 0) { ret = (int)pid; goto fail; }
+        if (pid < 0) { 
+            ret = (int)pid; 
+            goto fail; 
+        }
         *out = (uint64_t)pid;
     }
     ret = 0;
     goto done;
 
 fail:
-    if (h >= 0) proc_destroy(h);
+    if (h >= 0) {
+        proc_destroy(h);
+    }
 done:
     free(data);
     return ret;

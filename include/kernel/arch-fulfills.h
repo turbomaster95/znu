@@ -21,6 +21,9 @@ void arch_syscall_init(uintptr_t stack_top);
 void arch_yield(void);
 void arch_main_init(void);
 void arch_basic_init(void);
-_Noreturn void arch_enter_usermode(uint64_t *pml4, uintptr_t kstack_top,
-                                   uintptr_t entry, uintptr_t stack);
+int arch_user_range_ok(uintptr_t addr, size_t len);
+int arch_takein(void *kdst, const void *usrc, size_t len);
+int arch_takeout(void *udst, const void *ksrc, size_t len);
+_Noreturn void arch_enter_usermode(uint64_t *pml4, uintptr_t kstack_top, uintptr_t entry, uintptr_t stack);
+
 #endif

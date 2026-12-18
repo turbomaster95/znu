@@ -1,26 +1,29 @@
 #include <stdlib.h>
 #include <syscall.h>
 
+#define ALIGN16(x) ((x + 15) & ~15)
+
 static uintptr_t heap_end = 0;
+
+// Allocation header: stores the original (unaligned) size before the user ptr.
+typedef struct {
+    size_t size;
+} malloc_hdr;
 
 void* malloc(size_t size) {
     if (size == 0) return NULL;
 
-    // Align size to 16 bytes
-    size = (size + 15) & ~15;
-
-    // syscall 12 is sys_brk
+    size_t total = ALIGN16(sizeof(malloc_hdr) + size);
     uintptr_t current_brk;
     __asm__ volatile ("syscall" : "=a"(current_brk) : "a"(12), "D"(0) : "rcx", "r11", "memory");
-
-    uintptr_t next_brk = current_brk + size;
-    
+    uintptr_t next_brk = current_brk + total;
     uintptr_t ret;
     __asm__ volatile ("syscall" : "=a"(ret) : "a"(12), "D"(next_brk) : "rcx", "r11", "memory");
-
     if (ret == (uintptr_t)-1) return NULL;
 
-    return (void*)current_brk;
+    malloc_hdr *hdr = (malloc_hdr*)current_brk;
+    hdr->size = size;
+    return (void*)(current_brk + sizeof(malloc_hdr));
 }
 
 void free(void* ptr) {
@@ -42,12 +45,21 @@ void* realloc(void* ptr, size_t size) {
         free(ptr);
         return NULL;
     }
-    
-    // Stub: just allocate new and copy (dangerous but works for small stuff)
+
+    malloc_hdr *hdr = (malloc_hdr*)((uintptr_t)ptr - sizeof(malloc_hdr));
+    size_t old_size = hdr->size;
+
+    if (size <= old_size) {
+        // Shrink: just update the header, keep the same pointer
+        hdr->size = size;
+        return ptr;
+    }
+
+    // Grow: allocate new, copy min(old_size, size), free old (no-op for bump)
     void* new_ptr = malloc(size);
     if (new_ptr) {
-        // We don't know the old size, so we can't copy properly.
-        // This is a major limitation of this simple allocator.
+        size_t copy = (old_size < size) ? old_size : size;
+        __builtin_memcpy(new_ptr, ptr, copy);
     }
     return new_ptr;
 }

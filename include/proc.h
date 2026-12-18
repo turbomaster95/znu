@@ -86,9 +86,8 @@ typedef struct process {
 
     char name[32];
 
-    uint64_t exec_flags;     /* JO_F_* for .jo images (JO_F_SERVER = may register
-                                system ports, e.g. "elfd"), 0 for ELF             */
-    struct zipc_proc *ipc;   /* IPC handle table + restart state (kernel/ipc.c) */
+    uint64_t exec_flags;     // JO_F_* for .jo images (JO_F_SERVER = may register system ports, e.g. "elfd"), 0 for ELF
+    struct zipc_proc *ipc;   // IPC handle table + restart state
 } process_t;
 
 extern process_t* processes[MAX_PROCESSES];
@@ -102,7 +101,6 @@ registers_t* scheduler(registers_t* regs);
 void init_scheduler(void);
 int add_process(process_t* proc);
 
-/* ELF spawns are built by elfd; hand the new pid back to the real parent. */
 int proc_api_reparent(uint64_t pid, uint64_t parent_pid);
 
 int do_wait(int pid, int* status, bool* should_block);

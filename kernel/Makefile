@@ -42,8 +42,9 @@ CFLAGS_diskio.o += -I$(srctree)/lib/fatfs/source
 obj-y += diskio.o
 obj-$(CONFIG_KTEST) += tests.o
 obj-y += initcall.o
+obj-y += uaccess.o
 
-CFLAGS_netdemo.o += -I$(srctree)/drivers/external/znet/include
+#CFLAGS_netdemo.o += -I$(srctree)/drivers/external/znet/include
 #obj-y += netdemo.o
 
 # Folders
