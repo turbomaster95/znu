@@ -157,15 +157,15 @@ static int pick_next_process(void) {
     return -1;
 }
 
-extern cpu_context_t main_cpu_context;   /* GS shadow on CPU 0 (arch/x86/syscall.c) */
+extern cpu_context_t main_cpu_context;    // GS shadow on CPU 0 (arch/x86/syscall.c)
 
 static void update_kernel_stack(process_t* proc) {
     if (!proc)
         return;
 
-    /* syscall_entry does `mov rsp, [gs:0]`: that slot must always hold this
-     * process's kernel stack. A user address here is the bug that faults the
-     * entry stub with RSP = user stack top, so catch it at the source. */
+    // syscall_entry does `mov rsp, [gs:0]`: that slot must always hold this
+    // * process's kernel stack. A user address here is the bug that faults the
+    // * entry stub with RSP = user stack top, so catch it at the source.
     if (proc->kstack_top < 0xFFFF800000000000ULL) {
         debugerr("[sched] pid %lu kstack_top %p is not a kernel address",
                  (unsigned long)proc->pid, (void*)proc->kstack_top);
@@ -179,7 +179,7 @@ static void update_kernel_stack(process_t* proc) {
     extern cpu_context_t cpu_contexts[MAX_CPUS];
     cpu_contexts[cpu_id].kernel_stack = proc->kstack_top;
 
-    /* CPU 0's GS base points at main_cpu_context, not cpu_contexts[0]. */
+    // CPU 0's GS base points at main_cpu_context, not cpu_contexts[0].
     if (cpu_id == 0)
         main_cpu_context.kernel_stack = proc->kstack_top;
 }
@@ -203,8 +203,8 @@ static void process_destroy(process_t* proc) {
 
     zipc_process_exit(proc);
 
-    /* Reap any half-built proc_* handles owned by this process (e.g. elfd
-     * crashing mid-load) so staged PML4s don't leak. */
+    // Reap any half-built proc_* handles owned by this process (e.g. elfd
+    // * crashing mid-load) so staged PML4s don't leak.
     extern void proc_api_process_exit(uint64_t pid);
     proc_api_process_exit(proc->pid);
 
@@ -270,6 +270,7 @@ void init_scheduler(void) {
 
     idle_process->pid = 0;
     idle_process->parent_pid = 0;
+    strncpy(idle_process->name, "idle", sizeof(idle_process->name) - 1);
     idle_process->state = TASK_RUNNING;
     idle_process->priority = PRIO_IDLE;
     idle_process->is_kthread = true;
@@ -392,8 +393,8 @@ registers_t* process_scheduler(registers_t* regs) {
 
     update_kernel_stack(next);
 
-    /* Each process owns its TLS block: restore its %fs base on every switch.
-     * Otherwise a freshly spawned binary runs with the previous process's %fs. */
+    // Each process owns its TLS block: restore its %fs base on every switch.
+    // * Otherwise a freshly spawned binary runs with the previous process's %fs.
     {
         uint64_t fs = next->tls_base;
         __asm__ volatile("wrmsr" : : "c"(0xC0000100U), "a"((uint32_t)fs), "d"((uint32_t)(fs >> 32)) : "memory");
@@ -458,8 +459,8 @@ int do_wait(int pid, int* status, bool* should_block) {
     return 0;
 }
 
-/* Tear the current process down and return the next context to run.
- * Does not restore it: do_exit restores, the fault path returns it to the stub. */
+// Tear the current process down and return the next context to run.
+// * Does not restore it: do_exit restores, the fault path returns it to the stub.
 static registers_t* exit_current(int code) {
     if (!current_process || current_process == idle_process)
         panic("invalid process exit");
@@ -469,7 +470,7 @@ static registers_t* exit_current(int code) {
     exiting->exit_code = code;
     exiting->state = TASK_ZOMBIE;
 
-    zipc_process_exit(exiting);   /* peers get EPIPE/HUP now, not at reap time */
+    zipc_process_exit(exiting);    // peers get EPIPE/HUP now, not at reap time
 
     adopt_children(exiting);
 
@@ -495,11 +496,11 @@ static registers_t* exit_current(int code) {
 
 registers_t* do_exit(int code) {
     force_context_restore(exit_current(code));
-    return NULL; /* not reached */
+    return NULL;  // not reached
 }
 
-/* Kill the current ring-3 process after a fatal CPU exception.
- * Returns the context the exception stub should iret into. */
+// Kill the current ring-3 process after a fatal CPU exception.
+// * Returns the context the exception stub should iret into.
 registers_t* do_exit_fault(int signo) {
     return exit_current(128 + signo);
 }
@@ -532,7 +533,7 @@ process_t* clone_process(process_t* src, registers_t* regs) {
     dst->tls_base = src->tls_base;
     dst->tls_size = src->tls_size;
     dst->exec_flags = src->exec_flags;
-    dst->ipc = NULL; /* zipc handles are not inherited across fork */
+    dst->ipc = NULL;  // zipc handles are not inherited across fork
 
     dst->blocked_signals = src->blocked_signals;
 

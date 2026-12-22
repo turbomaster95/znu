@@ -7,12 +7,8 @@
 # .config is included by main Makefile.
 # ---------------------------------------------------------------------------
 # fixdep: 	 Used to generate dependency information during build process
-# devcom: 	 Used to generate devfs listings automatically during build
-# procom: 	 Used to generate procfs listings automatically during build
 
 hostprogs-y	:= fixdep
-hostprogs-y	+= devcom
-hostprogs-y	+= procom
 subdir-y        += zcfc
 always		:= $(hostprogs-y)
 

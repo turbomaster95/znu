@@ -18,6 +18,7 @@
 #include <regs.h>
 #include <ipc.h>
 #include <znu_syscalls.h>
+#include <sysctl.h>
 
 extern void hcf(void);
 extern void enable_nx_bit(void);
@@ -40,7 +41,7 @@ extern size_t keyboard_read(char* buf, size_t count);
 
 #include <sys/stat.h>
 
-static bool is_user_addr(void* ptr, size_t len) {
+bool is_user_addr(void* ptr, size_t len) {
     uintptr_t addr = (uintptr_t)ptr;
     if (addr >= 0x0000800000000000ULL || (addr + len) > 0x0000800000000000ULL) {
         return false;
@@ -294,7 +295,15 @@ int sys_sysinfo(struct sysinfo* info) {
     
     kinfo.totalram = pmm_get_total_pages() * 4096;
     kinfo.freeram = pmm_get_free_pages() * 4096;
-    kinfo.procs = (unsigned short)process_count;
+    {
+        unsigned n = 0;
+        if (idle_process) n++;
+        n += (unsigned)kthread_get_count();
+        for (int i = 0; i < MAX_PROCESSES; i++) {
+            if (processes[i] && processes[i]->state != TASK_ZOMBIE) n++;
+        }
+        kinfo.procs = (unsigned short)n;
+    }
     kinfo.mem_unit = 1;
     
     memcpy(info, &kinfo, sizeof(struct sysinfo));
@@ -351,7 +360,7 @@ int sys_fstat(int fd, struct stat* buf) {
     return 0;
 }
 
-/* Pack a loader request as: path\0 argv[]\0 \0 envp[]\0 \0 (<= ZIPC_MAX_DATA). */
+// Pack a loader request as: path\0 argv[]\0 \0 envp[]\0 \0 (<= ZIPC_MAX_DATA).
 static uint32_t loader_pack_args(uint8_t *buf, uint32_t cap,
                                  const char *path, char **argv, char **envp)
 {
@@ -376,19 +385,19 @@ static uint32_t loader_pack_args(uint8_t *buf, uint32_t cap,
 int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
     if (!current_process) return -1;
 
-    /* Re-entered after an elfd RPC blocked us? Consume the reply first. */
+    // Re-entered after an elfd RPC blocked us? Consume the reply first.
     {
         uint64_t word[4]; uint32_t rlen = 0;
         long rr = zipc_loader_result(word, NULL, 0, &rlen);
         if (rr == 1) {
             if ((int64_t)word[0] < 0) return (long)(int64_t)word[0];
-            /* proc_start() parented the child to elfd; give it back so the
-             * original caller (usually init) can wait() for it. */
+            // proc_start() parented the child to elfd; give it back so the
+            // * original caller (usually init) can wait() for it.
             proc_api_reparent(word[1], current_process->pid);
-            return (long)word[1];                  /* new pid */
+            return (long)word[1];                   // new pid
         }
         if (rr == -EAGAIN) {
-            return zipc_loader_call(regs, "elfd", 0, 0, 0, NULL, 0); /* re-park, rewind rip */
+            return zipc_loader_call(regs, "elfd", 0, 0, 0, NULL, 0);  // re-park, rewind rip
         }
         if (rr < 0) return rr;
     }
@@ -463,7 +472,7 @@ int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
         image = (uint8_t*)node->data;
     }
 
-    /* Only jell-o images are spawned in-kernel. ELF is delegated to /bin/elfd. */
+    // Only jell-o images are spawned in-kernel. ELF is delegated to /bin/elfd.
     extern int image_is_jo(const void *data, uint64_t size);
     extern process_t* create_process_from_jo(const uint8_t* data, uint64_t size, char** argv, char** envp);
     process_t* proc = NULL;
@@ -481,7 +490,7 @@ int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
         if (k_argv) { for (int j=0; k_argv[j]; j++) kfree(k_argv[j]); kfree(k_argv); }
         if (k_envp) { for (int j=0; k_envp[j]; j++) kfree(k_envp[j]); kfree(k_envp); }
         clac();
-        return r;                              /* ZIPC_BLOCK parks the caller */
+        return r;                               // ZIPC_BLOCK parks the caller
     }
 
     if (allocated && image) kfree(image);
@@ -555,8 +564,8 @@ long sys_fork(registers_t* regs) {
 long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
     if (!current_process) return -1;
 
-    /* Re-entered after the elfd RPC parked us? elfd replies with a staged
-     * proc handle; commit it over this process and jump to the new entry. */
+    // Re-entered after the elfd RPC parked us? elfd replies with a staged
+    // * proc handle; commit it over this process and jump to the new entry.
     {
         uint64_t word[4]; uint32_t rlen = 0;
         long rr = zipc_loader_result(word, NULL, 0, &rlen);
@@ -572,7 +581,7 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
             return 0;
         }
         if (rr == -EAGAIN)
-            return zipc_loader_call(regs, "elfd", 0, 0, 0, NULL, 0); /* re-park, rewind rip */
+            return zipc_loader_call(regs, "elfd", 0, 0, 0, NULL, 0);  // re-park, rewind rip
         if (rr < 0) return rr;
     }
 
@@ -652,7 +661,7 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
         clac();
     }
 
-    /* Only jell-o images are loaded in-kernel. ELF is handled by the userspace elfd. */
+    // Only jell-o images are loaded in-kernel. ELF is handled by the userspace elfd.
     extern int image_is_jo(const void *data, uint64_t size);
     extern int replace_process_with_jo(process_t *proc, const uint8_t *data, uint64_t size,
                                        char **argv, char **envp, registers_t *regs);
@@ -668,7 +677,7 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
         kfree(image);
         if (k_argv) { for (int j=0; k_argv[j]; j++) kfree(k_argv[j]); kfree(k_argv); }
         if (k_envp) { for (int j=0; k_envp[j]; j++) kfree(k_envp[j]); kfree(k_envp); }
-        return r;                              /* ZIPC_BLOCK parks the caller */
+        return r;                               // ZIPC_BLOCK parks the caller
     }
 
     int result = replace_process_with_jo(current_process, image, node->size, k_argv, k_envp, regs);
@@ -776,8 +785,8 @@ long sys_arch_prctl(int code, unsigned long addr) {
 }
 
 struct iovec {
-    void  *iov_base;    /* Starting address */
-    size_t iov_len;     /* Number of bytes to transfer */
+    void  *iov_base;     // Starting address
+    size_t iov_len;      // Number of bytes to transfer
 };
 
 struct zfilt_result {
@@ -812,7 +821,7 @@ long sys_zfilt(const void* code_ptr, size_t len, struct zfilt_result* res_ptr) {
     clac();
 
     int ret = 0;
-    /* ret = execute_or_verify_bytecode(kbuf, len); */
+    // ret = execute_or_verify_bytecode(kbuf, len);
 
     if (res_ptr) {
         struct zfilt_result kres;
@@ -839,6 +848,7 @@ uint64_t syscall_handler(registers_t* regs) {
     uint64_t arg3 = regs->rdx;
     uint64_t arg4 = regs->r10;
     uint64_t arg5 = regs->r8;
+    uint64_t arg6 = regs->r9;
 
     //debugln("syscall: %d (arg1: %p)", num, (void*)regs->rdi);
 
@@ -924,13 +934,13 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         case 59: { // execve
             long r = sys_execve((const char*)arg1, (char**)arg2, (char**)arg3, regs);
-            if (r == ZIPC_BLOCK) return 1;     /* parked; syscall restarts on reply */
+            if (r == ZIPC_BLOCK) return 1;      // parked; syscall restarts on reply
             regs->rax = (uint64_t)r;
             return (uint64_t)regs;
         }
         case ZNU_SYS_spawn: { // spawn (znu)
             long r = sys_spawn((const char*)arg1, (char**)arg2, (char**)arg3, regs);
-            if (r == ZIPC_BLOCK) return 1;     /* parked; syscall restarts on reply */
+            if (r == ZIPC_BLOCK) return 1;      // parked; syscall restarts on reply
             regs->rax = (uint64_t)r;
             return (uint64_t)regs;
         }
@@ -1000,7 +1010,7 @@ uint64_t syscall_handler(registers_t* regs) {
 	    struct timespec { long tv_sec; long tv_nsec; };
 	    if (!current_process) { regs->rax = 0; return (uint64_t)regs; }
 
-	    /* Restart after sleep: marker means we already slept. */
+	    // Restart after sleep: marker means we already slept.
 	    if (current_process->wait_reason == WAIT_SLEEP && current_process->wait_channel == (void*)&current_process->sleep_deadline) {
 	        current_process->wait_reason = WAIT_NONE;
 	        current_process->wait_channel = NULL;
@@ -1034,8 +1044,8 @@ uint64_t syscall_handler(registers_t* regs) {
 	    current_process->state = TASK_SLEEPING;
 	    current_process->wait_reason = WAIT_SLEEP;
 	    current_process->wait_channel = (void*)&current_process->sleep_deadline;
-	    regs->rip -= 2; /* restart syscall instruction on wake */
-	    return 1; /* block */
+	    regs->rip -= 2;  // restart syscall instruction on wake
+	    return 1;  // block
 	}
 
 	case 302: // prlimit64
@@ -1092,46 +1102,95 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
 	}
 
-	/* proc_*: userspace loader/process-construction syscalls (elfd) */
-	case ZNU_SYS_proc_new: { /* proc_new() -> handle */
+	// proc_*: userspace loader/process-construction syscalls (elfd)
+	case ZNU_SYS_proc_new: {  // proc_new() -> handle
 	    extern long sys_proc_new(void);
 	    regs->rax = (uint64_t)sys_proc_new();
 	    return (uint64_t)regs;
 	}
-	case ZNU_SYS_proc_map: { /* proc_map(h, uva, len, prot, src, src_len) */
+	case ZNU_SYS_proc_map: {  // proc_map(h, uva, len, prot, src, src_len)
 	    extern long sys_proc_map(int, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 	    regs->rax = (uint64_t)sys_proc_map((int)arg1, arg2, arg3, arg4, arg5, regs->r9);
 	    return (uint64_t)regs;
 	}
-	case ZNU_SYS_proc_protect: { /* proc_protect(handle, uva, len, prot) */
+	case ZNU_SYS_proc_protect: {  // proc_protect(handle, uva, len, prot)
 	    extern long sys_proc_protect(int, uint64_t, uint64_t, uint64_t);
 	    regs->rax = (uint64_t)sys_proc_protect((int)arg1, arg2, arg3, arg4);
 	    return (uint64_t)regs;
 	}
-	case ZNU_SYS_proc_set_tls: { /* proc_set_tls(handle, base) */
+	case ZNU_SYS_proc_set_tls: {  // proc_set_tls(handle, base)
 	    extern long sys_proc_set_tls(int, uint64_t);
 	    regs->rax = (uint64_t)sys_proc_set_tls((int)arg1, arg2);
 	    return (uint64_t)regs;
 	}
-	case ZNU_SYS_proc_set_meta: { /* proc_set_meta(handle, entry, rsp, brk_start) */
-	    extern long sys_proc_set_meta(int, uint64_t, uint64_t, uint64_t);
-	    regs->rax = (uint64_t)sys_proc_set_meta((int)arg1, arg2, arg3, arg4);
+	case ZNU_SYS_proc_set_meta: {
+	    extern long sys_proc_set_meta(int, uint64_t, uint64_t, uint64_t, const char*);
+	    regs->rax = (uint64_t)sys_proc_set_meta((int)arg1, arg2, arg3, arg4, (const char*)arg5);
 	    return (uint64_t)regs;
 	}
-	case ZNU_SYS_proc_start: { /* proc_start(handle) -> pid */
+	case ZNU_SYS_proc_start: {  // proc_start(handle) -> pid
 	    extern long sys_proc_start(int);
 	    regs->rax = (uint64_t)sys_proc_start((int)arg1);
 	    return (uint64_t)regs;
 	}
-	case ZNU_SYS_proc_exec_commit: { /* proc_exec_commit(handle) -> replaces current process image */
+	case ZNU_SYS_proc_exec_commit: {  // proc_exec_commit(handle) -> replaces current process image
 	    extern long sys_proc_exec_commit(int, registers_t*);
 	    regs->rax = (uint64_t)sys_proc_exec_commit((int)arg1, regs);
 	    return (uint64_t)regs;
 	}
-	case ZNU_SYS_proc_destroy: { /* proc_destroy(handle) */
+	case ZNU_SYS_proc_destroy: {  // proc_destroy(handle)
 	    extern long sys_proc_destroy(int);
 	    regs->rax = (uint64_t)sys_proc_destroy((int)arg1);
 	    return (uint64_t)regs;
+	}
+
+	case ZNU_SYS_proc_list: {  // znu ps
+		typedef struct { uint64_t pid; uint64_t ppid; int32_t state; uint32_t flags; char name[32]; } znu_procinfo_t;
+		znu_procinfo_t *ubuf = (znu_procinfo_t*)arg1;
+		size_t maxn = (size_t)arg2;
+		process_t *list[MAX_PROCESSES + MAX_KTHREADS + 1];
+		size_t total = 0;
+		if (idle_process) list[total++] = idle_process;
+		total += (size_t)kthread_snapshot(&list[total], MAX_KTHREADS);
+		for (int i = 0; i < MAX_PROCESSES; i++) {
+			process_t *p = processes[i];
+			if (!p || p->state == TASK_ZOMBIE) continue;
+			if (total < sizeof(list) / sizeof(list[0])) list[total++] = p;
+		}
+		if (maxn > total) maxn = total;
+		if (maxn && (!ubuf || !is_user_addr(ubuf, maxn * sizeof(znu_procinfo_t)))) {
+			regs->rax = (uint64_t)-EFAULT;
+			return (uint64_t)regs;
+		}
+		for (size_t out = 0; out < maxn; out++) {
+			process_t *p = list[out];
+			znu_procinfo_t info;
+			memset(&info, 0, sizeof(info));
+			info.pid = p->pid;
+			info.ppid = p->parent_pid;
+			info.state = (int32_t)p->state;
+			info.flags = p->is_kthread ? ZNU_PROC_F_KTHREAD : 0;
+			strncpy(info.name, p->name[0] ? p->name : "unknown", sizeof(info.name)-1);
+			stac();
+			memcpy(&ubuf[out], &info, sizeof(info));
+			clac();
+		}
+		regs->rax = maxn;
+		return (uint64_t)regs;
+	}
+
+	case ZNU_SYS_sysctl: {
+		regs->rax = (uint64_t)sys_sysctl((const int*)arg1, (unsigned)arg2,
+		                                 (void*)arg3, (size_t*)arg4,
+		                                 (const void*)arg5, (size_t)arg6);
+		return (uint64_t)regs;
+	}
+
+	case ZNU_SYS_sysctl_byname: {
+		regs->rax = (uint64_t)sys_sysctl_byname((const char*)arg1,
+		                                         (void*)arg2, (size_t*)arg3,
+		                                         (const void*)arg4, (size_t)arg5);
+		return (uint64_t)regs;
 	}
 
 	case ZNU_SYS_zfilt: // sys_zfilt (znu)

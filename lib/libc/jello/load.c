@@ -319,7 +319,7 @@ int image_is_jo(const void *data, uint64_t size)
 
 static int jo_load_image(process_t *proc, const uint8_t *data, const jo_header_t *hdr)
 {
-    uint64_t pte_flags = PTE_PRESENT | PTE_WRITABLE | PTE_USER; /* RWX: flat image */
+    uint64_t pte_flags = PTE_PRESENT | PTE_WRITABLE | PTE_USER;  // RWX: flat image
     map_user_range(proc->pml4, (uintptr_t)hdr->load_vaddr,
                    (uintptr_t)(hdr->load_vaddr + hdr->mem_size), pte_flags);
     if (hdr->image_size > 0)
@@ -400,8 +400,14 @@ process_t *create_process_from_jo(const uint8_t *data, uint64_t size, char **arg
 
     proc->pid        = next_pid++;
     proc->state      = TASK_READY;
-    proc->parent_pid = current_process ? current_process->pid : 0;
+    proc->parent_pid = (current_process && !current_process->is_kthread)
+                       ? current_process->pid : 0;
     proc->priority   = PRIO_NORMAL;
+    if (argv && argv[0]) {
+        const char *base = strrchr(argv[0], '/');
+        base = base ? base + 1 : argv[0];
+        strncpy(proc->name, base, sizeof(proc->name) - 1);
+    }
 
     void *kstack = kmalloc(32768);
     if (!kstack) { kfree(proc); return NULL; }
@@ -419,8 +425,8 @@ process_t *create_process_from_jo(const uint8_t *data, uint64_t size, char **arg
     return proc;
 }
 
-/* Magic-sniffing dispatcher: only jell-o is loaded in-kernel.
- * ELF loading is delegated to the userspace elfd daemon (user/elfd). */
+// Magic-sniffing dispatcher: only jell-o is loaded in-kernel.
+// * ELF loading is delegated to the userspace elfd daemon (user/elfd).
 process_t *create_process_from_image(const uint8_t *data, uint64_t size, char **argv, char **envp)
 {
     if (image_is_jo(data, size))
@@ -508,8 +514,8 @@ int replace_process_with_image(process_t *proc, const uint8_t *data, uint64_t si
     return -ENOEXEC;
 }
 
-/* Legacy boot helper: kept as a no-op stub name for compatibility; kernel boot
- * now uses jell-o images. */
+// Legacy boot helper: kept as a no-op stub name for compatibility; kernel boot
+// * now uses jell-o images.
 void load_elf(uint8_t *elf_data)
 {
     (void)elf_data;

@@ -14,8 +14,6 @@ extern cpu_context_t cpu_contexts[MAX_CPUS];
 extern int current_process_index;
 extern cpu_context_t main_cpu_context;
 
-#define MAX_KTHREADS 64
-
 static process_t* kthreads[MAX_KTHREADS];
 static int kthread_count = 0;
 static int kthread_cursor = 0;
@@ -91,6 +89,15 @@ int kthread_register(process_t* thread) {
     kthreads[slot] = thread;
     kthread_count++;
     return 0;
+}
+
+int kthread_snapshot(process_t **out, int max) {
+    int n = 0;
+    if (!out || max <= 0) return 0;
+    for (int i = 0; i < MAX_KTHREADS && n < max; i++) {
+        if (kthreads[i]) out[n++] = kthreads[i];
+    }
+    return n;
 }
 
 process_t* kthread_create(void (*fn)(void*), void* arg, const char* name) {

@@ -1,13 +1,4 @@
-NODES := $(wildcard $(src)/*/main.c)
-
-$(obj)/procfs.c: $(NODES) $(srctree)/scripts/basic/procom
-	@echo "  PROCGEN $@"
-	$(Q)$(srctree)/scripts/basic/procom $(srctree)/kernel/vfs/procfs $@
-
-clean-files += procfs.c
 obj-y += procfs.o
-
-$(obj)/procfs.o: $(obj)/configd
 
 targets += configd
 

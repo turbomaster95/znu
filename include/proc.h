@@ -38,6 +38,7 @@ typedef enum {
 } process_wait_reason_t;
 
 #define MAX_PROCESSES 64
+#define MAX_KTHREADS 64
 #define MAX_FILES 32
 #define KTHREAD_STACK_SIZE 16384
 
@@ -119,6 +120,7 @@ void kthread_wake(process_t* thread);
 registers_t* kthread_scheduler(registers_t* regs);
 int kthread_register(process_t* thread);
 int kthread_get_count(void);
+int kthread_snapshot(process_t **out, int max);
 
 registers_t* process_scheduler(registers_t* regs);
 registers_t* scheduler_dispatch(registers_t* regs);

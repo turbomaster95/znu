@@ -168,19 +168,16 @@ void kmain(void) {
     
     const char* init_argv[] = {"/bin/init", NULL};
     const char* init_envp[] = {"PATH=/bin", "TERM=linux", "HOME=/", NULL};
-    /* /bin/init must be a jell-o (.jo) image (kernel no longer loads ELF). */
+    // /bin/init must be a jell-o (.jo) image (kernel no longer loads ELF).
     process_t* init_proc = create_process_from_image((uint8_t*)init_node->data, init_node->size, (char**)init_argv, (char**)init_envp);
     if (!init_proc) {
         panic("/bin/init could not be loaded (must be a .jo image; ELF needs /bin/elfd)");
     }
+    __asm__ volatile("cli" ::: "memory");
     add_process(init_proc);
     init_proc->state = TASK_RUNNING;
     current_process = init_proc;
     init_process = init_proc;
-
-    // Set the current process for the scheduler/syscalls
-    extern process_t* current_process;
-    current_process = init_process;
 
     vfs_node_t* init_module = vfs_path_to_node("/init.ko");
 
@@ -194,8 +191,8 @@ void kmain(void) {
        vmm_switch(init_proc->pml4);
        
        extern cpu_context_t main_cpu_context;
-       
-       //tss_per_cpu[0].rsp0 = init_proc->kstack_top;
+       extern struct tss tss_per_cpu[MAX_CPUS];
+       tss_per_cpu[0].rsp0 = init_proc->kstack_top;
        main_cpu_context.kernel_stack = init_proc->kstack_top;
 
        p_info("kernel", "Jumping to Ring 3...");

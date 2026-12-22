@@ -43,6 +43,7 @@ obj-y += diskio.o
 obj-$(CONFIG_KTEST) += tests.o
 obj-y += initcall.o
 obj-y += uaccess.o
+obj-y += sysctl.o
 
 #CFLAGS_netdemo.o += -I$(srctree)/drivers/external/znet/include
 #obj-y += netdemo.o

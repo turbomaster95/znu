@@ -1,10 +1,10 @@
-/*
- * elf_load.c - userspace ELF loader for elfd.
- *
- * No kernel headers, no direct PML4/HHDM access: the image is assembled in a
- * staged process through the proc_* syscalls, then either started (spawn) or
- * handed back to the kernel as a handle (exec).
- */
+//
+// * elf_load.c - userspace ELF loader for elfd.
+// *
+// * No kernel headers, no direct PML4/HHDM access: the image is assembled in a
+// * staged process through the proc_* syscalls, then either started (spawn) or
+// * handed back to the kernel as a handle (exec).
+//
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -16,7 +16,7 @@
 #include <errno.h>
 #include <proc.h>
 
-/* Minimal ELF64 definitions (keep independent of the kernel's elf.h). */
+// Minimal ELF64 definitions (keep independent of the kernel's elf.h).
 typedef struct {
     unsigned char e_ident[16];
     uint16_t e_type, e_machine;
@@ -119,8 +119,8 @@ static void push_u64(uint8_t *buf, uintptr_t *sp, uint64_t v)
     push_bytes(buf, sp, &v, sizeof v);
 }
 
-/* Build the initial process stack in a local buffer, then copy it into the
- * staged process with proc_map(). Returns the final user-space RSP. */
+// Build the initial process stack in a local buffer, then copy it into the
+// * staged process with proc_map(). Returns the final user-space RSP.
 static uintptr_t build_stack(int h, char **argv, char **envp,
                              uintptr_t entry, uintptr_t phdr,
                              uint16_t phentsize, uint16_t phnum,
@@ -216,12 +216,12 @@ static uintptr_t build_stack(int h, char **argv, char **envp,
     return (uintptr_t)rsp;
 }
 
-/*
- * Load an ELF file into a staged process.
- * for_exec == 0: start it, *out = pid.
- * for_exec != 0: leave staged, *out = proc handle for kernel exec handoff.
- * Returns 0 or -errno.
- */
+//
+// * Load an ELF file into a staged process.
+// * for_exec == 0: start it, *out = pid.
+// * for_exec != 0: leave staged, *out = proc handle for kernel exec handoff.
+// * Returns 0 or -errno.
+//
 int elfd_load_elf(const char *path, char **argv, char **envp,
                   int for_exec, uint64_t *out)
 {
@@ -346,12 +346,13 @@ int elfd_load_elf(const char *path, char **argv, char **envp,
     }
     brk = (brk + 0xFFFULL) & ~0xFFFULL;
 
-    if (proc_set_meta(h, bias + eh->e_entry, (uint64_t)rsp, brk) < 0) {
+    if (proc_set_meta(h, bias + eh->e_entry, (uint64_t)rsp, brk,
+                      (argv && argv[0]) ? argv[0] : path) < 0) {
         goto fail;
     }
 
     if (for_exec) {
-        *out = (uint64_t)h;          /* kernel commits this handle */
+        *out = (uint64_t)h;           // kernel commits this handle
     } else {
         long pid = proc_start(h);
         if (pid < 0) { 
