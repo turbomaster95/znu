@@ -1,66 +1,53 @@
+#include <stdint.h>
+#include <string.h>
+#include <syscall.h>
 #include <stdio.h>
-#include <termios.h>
-#include <unistd.h>
-#include <stdlib.h>
-#define ZL_FREESTANDING
-#define ZL_MALLOC malloc
-#define ZL_FREE free
-#define ZL_WRITE write
-#define ZL_READ read
+#include <help.h>
 
-#include <zline.h>
+static const char *HELP =
+    "test_shell\t\ttiny built-in command loop (debug shell)\n"
+    "-h, --help\t\tShow this help and exit\n";
 
-struct termios orig_termios;
-
-void disableRawMode(void) {
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
-}
-
-void enableRawMode(void) {
-    tcgetattr(STDIN_FILENO, &orig_termios);
-    atexit(disableRawMode); // Ensure restore on crash/exit
-
-    struct termios raw = orig_termios;
-    raw.c_lflag &= ~(ECHO | ICANON | ISIG | IEXTEN);
-    /* Disable flow control (Ctrl-S/Ctrl-Q) and CR to NL mapping */
-    raw.c_iflag &= ~(IXON | ICRNL);
-    
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
-}
-
-void my_completion(const char *buf, zl_completions_t *lc) {
-    // List of all possible commands
-    const char *commands[] = {"ls", "lscpu", "lsblk", "znu-kernel", NULL};
-
-    for (int i = 0; commands[i] != NULL; i++) {
-        // Only add to the suggestions if the command starts with 
-        // what the user has typed so far
-        if (zl_startswith(commands[i], buf)) {
-            zl_add_completion(lc, commands[i]);
-        }
+static void handle_command(char *cmd) {
+    if (strcmp(cmd, "help") == 0) {
+        printf("Commands:\n  help     - show this\n  clear    - clear screen\n  echo ... - print text\n  reboot   - reboot\n  exit     - exit\n");
+    } else if (strcmp(cmd, "clear") == 0) {
+        printf("\033[2J\033[H");
+    } else if (strncmp(cmd, "echo ", 5) == 0) {
+        printf("%s\n", cmd + 5);
+    } else if (strcmp(cmd, "reboot") == 0) {
+        printf("Rebooting...\n");
+        sys_reboot();
+    } else if (strcmp(cmd, "exit") == 0) {
+        sys_exit(0);
+    } else if (cmd[0] != '\0') {
+        printf("Unknown command: %s\n", cmd);
     }
 }
 
-int main(void) {
-    printf("ZLINE 2.0 - Press Ctrl-C to exit, Ctrl-R to search\n");
-
-    enableRawMode();
-
-    zline_t *zl = zline_init("\033[1;32mzline\033[0m> ");
-    zline_set_completion_callback(zl, my_completion);
-
+int main(int argc, char **argv) {
+    help_register(HELP);
+    if (help_wants(argc, argv)) { help_show("test_shell"); return 0; }
+    (void)argc; (void)argv;
+    char cmd[256];
+    int pos = 0;
+    printf("\n  znu debug shell - type 'help'\n\nznu> ");
     while (1) {
-        char *line = zline_read(zl);
-        
-        if (line == NULL) { // Ctrl-C returns NULL
-	    printf("Goodbye!\n");
-            break;
+        char c = 0;
+        if (sys_read(0, &c, 1) == 1) {
+            if (c == '\n' || c == '\r') {
+                printf("\n");
+                cmd[pos] = '\0';
+                handle_command(cmd);
+                pos = 0;
+                printf("znu> ");
+            } else if (c == '\b' || c == 127) {
+                if (pos > 0) { pos--; printf("\b \b"); }
+            } else if (pos < (int)sizeof(cmd) - 1 && c >= 32) {
+                cmd[pos++] = c;
+                char s[2] = {c, 0}; printf("%s", s);
+            }
         }
-
-        disableRawMode();
-        printf("You entered: [%s]\n", line);
-        enableRawMode();
     }
-    exit(0);
     return 0;
 }

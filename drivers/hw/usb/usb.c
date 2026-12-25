@@ -30,10 +30,17 @@ static void usb_hid_key(struct tendril_hid *hid, uint16_t key, bool pressed, uin
     keyboard_handle_hid_key(key, pressed, modifiers);
 }
 
+static void usb_hid_pointer(struct tendril_hid *hid, const struct tendril_hid_pointer_event *ev) {
+    (void)hid;
+    if (ev->dx || ev->dy || ev->wheel || ev->buttons)
+        evdev_push_mouse_rel(ev->dx, ev->dy, ev->wheel, ev->buttons);
+}
+
 static const struct tendril_hid_callbacks usb_hid_callbacks = {
     .attach = usb_hid_attach,
     .detach = usb_hid_detach,
-    .key = usb_hid_key
+    .key = usb_hid_key,
+    .pointer = usb_hid_pointer
 };
 
 void usb_init(void) {

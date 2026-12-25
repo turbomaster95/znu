@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+extern int errno;
+
 /* Taken from the linux source code at include/uapi/asm-generic */
 
 #line 1 "errno-base.h"

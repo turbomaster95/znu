@@ -1,293 +1,99 @@
-#include <stdio.h>
+#include <stdint.h>
 #include <string.h>
-#include <stdbool.h>
-#include <termios.h>
-#include <unistd.h>
-#include <stdlib.h>
-#include <fcntl.h>
+#include <syscall.h>
+#include <stdio.h>
 #include <sys/wait.h>
+#include <help.h>
 
-#define ZL_FREESTANDING
-#define ZL_MALLOC malloc
-#define ZL_FREE free
-#define ZL_WRITE write
-#define ZL_READ read
+static const char *HELP =
+    "shz\t\tminimal znu shell\n"
+    "builtins: cd, pwd, exit, help\n"
+    "-h, --help\t\tShow this help and exit\n";
 
-#include <zline.h>
+static char cwd[256] = "/";
 
-#define EXEC    1
-#define REDIR   2
-#define PIPE    3
-#define LIST    4
-#define BACK    5
-#define MAXARGS 10
+static void prompt(void) { printf("znu %s > ", cwd); }
 
-struct cmd { int type; };
-struct execcmd { int type; char *argv[MAXARGS]; char *eargv[MAXARGS]; };
-struct redircmd { int type; struct cmd *cmd; char *file; int mode; int fd; };
-struct pipecmd { int type; struct cmd *left; struct cmd *right; };
-struct listcmd { int type; struct cmd *left; struct cmd *right; };
-struct backcmd { int type; struct cmd *cmd; };
-
-struct cmd *parsecmd(char*);
-
-/* Attempts to execute the binary, falling back to /bin and /sbin paths */
-void znu_exec(char *path, char **argv) {
-    execv(path, argv);
-    
-    if (path[0] != '/') {
-        char buf[256];
-        snprintf(buf, sizeof(buf), "/bin/%s", path);
-        execv(buf, argv);
-        
-        snprintf(buf, sizeof(buf), "/sbin/%s", path);
-        execv(buf, argv);
+static int read_line(char *buf, int max) {
+    int pos = 0;
+    while (pos < max - 1) {
+        char c = 0;
+        if (sys_read(0, &c, 1) != 1) continue;
+        if (c == '\r') continue;
+        if (c == '\n') { printf("\n"); buf[pos] = '\0'; return pos; }
+        if (c == 127 || c == '\b') { if (pos > 0) { pos--; printf("\b \b"); } continue; }
+        if (c >= 32 && c < 127) { buf[pos++] = c; char e[2] = {c, 0}; printf("%s", e); }
     }
+    buf[pos] = '\0';
+    return pos;
 }
 
-void runcmd(struct cmd *cmd) {
-    struct execcmd *ecmd;
-    struct redircmd *rcmd;
-    struct listcmd *lcmd;
-    struct pipecmd *pcmd;
-    int pfd[2];
-    int pid, status;
-
-    if (cmd == 0) exit(0);
-
-    switch (cmd->type) {
-    case EXEC:
-        ecmd = (struct execcmd*)cmd;
-        if (ecmd->argv[0] == 0) exit(1);
-        znu_exec(ecmd->argv[0], ecmd->argv);
-        printf("sh: command not found: %s\n", ecmd->argv[0]);
-        exit(1);
-
-    case REDIR:
-        rcmd = (struct redircmd*)cmd;
-        close(rcmd->fd); // Free up target slot (0 or 1)
-        
-        int file_fd = open(rcmd->file, rcmd->mode, 0644);
-        if (file_fd < 0) {
-            printf("sh: open %s failed\n", rcmd->file);
-            exit(1);
-        }
-        // Since we closed rcmd->fd right before, open guarantees it snags that exact slot.
-        // If your kernel doesn't guarantee lowest-available fd allocation, uncomment below:
-        // dup2(file_fd, rcmd->fd); 
-
-        runcmd(rcmd->cmd);
-        break;
-
-    case PIPE:
-        pcmd = (struct pipecmd*)cmd;
-        if (pipe(pfd) < 0) {
-            printf("sh: pipe creation failed\n");
-            exit(1);
-        }
-
-        /* 1. Fork out the left side stage process */
-        if (fork() == 0) {
-            close(1);       // Free stdout slot
-            dup(pfd[1]);    // Duplicate write-end of pipe into stdout
-            close(pfd[0]);  // Close unused read end
-            close(pfd[1]);  // Close original write tracker
-            runcmd(pcmd->left);
-        }
-
-        /* 2. Fork out the right side stage process */
-        if (fork() == 0) {
-            close(0);       // Free stdin slot
-            dup(pfd[0]);    // Duplicate read-end of pipe into stdin
-            close(pfd[0]);  // Close original read tracker
-            close(pfd[1]);  // Close unused write end
-            runcmd(pcmd->right);
-        }
-
-        /* 3. Parent shell closes its tracking ends and reaps both pipeline parts */
-        close(pfd[0]);
-        close(pfd[1]);
-        wait(&status);
-        wait(&status);
-        break;
-
-    case LIST:
-        lcmd = (struct listcmd*)cmd;
-        if (fork() == 0) runcmd(lcmd->left);
-        wait(&status);
-        if (fork() == 0) runcmd(lcmd->right);
-        wait(&status);
-        break;
-
-    case BACK:
-        if (fork() == 0) runcmd(((struct backcmd*)cmd)->cmd);
-        break;
+static int tokenize(char *line, char **argv, int max) {
+    int argc = 0;
+    char *p = line;
+    while (*p && argc < max - 1) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        argv[argc++] = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (*p) { *p = '\0'; p++; }
     }
-    exit(0);
+    argv[argc] = NULL;
+    return argc;
 }
 
-void shell_completion(const char *buf, zl_completions_t *lc) {
-    static const char *cmds[] = { "ls", "cat", "reboot", "shutdown", "clear", "mem", "exit", "mount", NULL };
-    for (int i = 0; cmds[i]; i++)
-        if (zl_startswith(cmds[i], buf)) zl_add_completion(lc, cmds[i]);
+static void resolve_path(const char *input, char *out, int out_size) {
+    char tmp[256];
+    if (input[0] == '/') { strncpy(tmp, input, sizeof(tmp) - 1); tmp[sizeof(tmp)-1] = '\0'; }
+    else { if (strcmp(cwd, "/") == 0) snprintf(tmp, sizeof(tmp), "/%s", input); else snprintf(tmp, sizeof(tmp), "%s/%s", cwd, input); }
+    int olen = 0; out[olen++] = '/'; char *p = tmp;
+    while (*p) { while (*p == '/') p++; if (*p == '\0') break; char *seg = p; while (*p && *p != '/') p++; int slen = p - seg;
+        if (slen == 1 && seg[0] == '.') continue;
+        if (slen == 2 && seg[0] == '.' && seg[1] == '.') { if (olen > 1) { olen--; while (olen > 1 && out[olen-1] != '/') olen--; } continue; }
+        if (olen > 1) out[olen++] = '/';
+        for (int i = 0; i < slen && olen < out_size - 1; i++) out[olen++] = seg[i];
+    }
+    if (olen == 0) out[olen++] = '/'; out[olen] = '\0';
 }
 
-int main(void) {
-    zline_t *zl = zline_init("\033[1;34mznu\033[0m \033[1;36m/\033[0m > ");
-    zline_set_completion_callback(zl, shell_completion);
+static void builtin_cd(int argc, char **argv) {
+    const char *target = (argc < 2) ? "/" : argv[1];
+    char resolved[256]; resolve_path(target, resolved, sizeof(resolved));
+    int fd = sys_open(resolved, 0);
+    if (fd < 0) { printf("cd: %s: no such directory\n", resolved); return; }
+    sys_close(fd);
+    strncpy(cwd, resolved, sizeof(cwd) - 1); cwd[sizeof(cwd)-1] = '\0';
+}
 
+static void run_command(int argc, char **argv) {
+    char path[256];
+    if (strchr(argv[0], '/')) { strncpy(path, argv[0], sizeof(path) - 1); path[sizeof(path)-1]='\0'; }
+    else { snprintf(path, sizeof(path), "/bin/%s", argv[0]); }
+    path[sizeof(path)-1] = '\0';
+    int fd = sys_open(path, 0);
+    if (fd < 0) { printf("%s: command not found\n", argv[0]); return; }
+    sys_close(fd);
+    int pid = sys_spawn(path, argv, NULL);
+    if (pid < 0) { printf("shz: failed to spawn %s (err %d)\n", path, pid); return; }
+    int status = 0; sys_wait(pid, &status);
+}
+
+int main(int argc, char **argv) {
+    help_register(HELP);
+    if (help_wants(argc, argv)) { help_show("shz"); return 0; }
+    (void)argc; (void)argv;
+    printf("shz: type 'help' for commands\n\n");
+    char line[256]; char *av[32];
     while (1) {
-        char *input = zline_read(zl);
-        if (!input) continue;
-
-        while (*input == ' ') input++;
-        if (*input == '\0') continue;
-
-        if (strcmp(input, "exit") == 0) break;
-        if (strcmp(input, "clear") == 0) { printf("\033[2J\033[H"); continue; }
-        
-        // Custom internal chdir so the shell process updates its state
-        if (strncmp(input, "cd ", 3) == 0) {
-            if (chdir(input + 3) < 0) printf("cannot cd %s\n", input + 3);
-            continue;
-        }
-
-        struct cmd *c = parsecmd(input);
-        
-        /* This fork keeps the core shell alive! */
-        if (fork() == 0) {
-            runcmd(c);
-        }
-        
-        int status;
-        wait(&status); // Wait for the spawned pipeline layer to finish execution
+        prompt();
+        if (read_line(line, sizeof(line)) <= 0) continue;
+        int ac = tokenize(line, av, 32);
+        if (ac == 0) continue;
+        if (strcmp(av[0], "exit") == 0) { printf("bye\n"); sys_exit(0); }
+        else if (strcmp(av[0], "cd") == 0) builtin_cd(ac, av);
+        else if (strcmp(av[0], "pwd") == 0) printf("%s\n", cwd);
+        else if (strcmp(av[0], "help") == 0) printf("builtins: cd pwd exit help\ncommands: /bin/<name> or just <name>\n");
+        else run_command(ac, av);
     }
     return 0;
-}
-
-/* --- Keep all your token parsing functions down here --- */
-struct cmd* execcmd(void) {
-    struct execcmd *cmd = malloc(sizeof(*cmd));
-    memset(cmd, 0, sizeof(*cmd));
-    cmd->type = EXEC;
-    return (struct cmd*)cmd;
-}
-
-struct cmd* redircmd(struct cmd *subcmd, char *file, int mode, int fd) {
-    struct redircmd *cmd = malloc(sizeof(*cmd));
-    memset(cmd, 0, sizeof(*cmd));
-    cmd->type = REDIR;
-    cmd->cmd = subcmd;
-    cmd->file = file;
-    cmd->mode = mode;
-    cmd->fd = fd;
-    return (struct cmd*)cmd;
-}
-
-struct cmd* pipecmd(struct cmd *left, struct cmd *right) {
-    struct pipecmd *cmd = malloc(sizeof(*cmd));
-    memset(cmd, 0, sizeof(*cmd));
-    cmd->type = PIPE;
-    cmd->left = left;
-    cmd->right = right;
-    return (struct cmd*)cmd;
-}
-
-struct cmd* listcmd(struct cmd *left, struct cmd *right) {
-    struct listcmd *cmd = malloc(sizeof(*cmd));
-    memset(cmd, 0, sizeof(*cmd));
-    cmd->type = LIST;
-    cmd->left = left;
-    cmd->right = right;
-    return (struct cmd*)cmd;
-}
-
-char whitespace[] = " \t\r\n\v";
-char symbols[] = "<|>&;()";
-
-int gettoken(char **ps, char *es, char **q, char **eq) {
-    char *s = *ps;
-    while(s < es && strchr(whitespace, *s)) s++;
-    if(q) *q = s;
-    int ret = *s;
-    switch(*s){
-    case 0: break;
-    case '|': case '(': case ')': case ';': case '&': case '<': s++; break;
-    case '>': s++; if(*s == '>'){ ret = '+'; s++; } break;
-    default:
-        ret = 'a';
-        while(s < es && !strchr(whitespace, *s) && !strchr(symbols, *s)) s++;
-        break;
-    }
-    if(eq) *eq = s;
-    while(s < es && strchr(whitespace, *s)) s++;
-    *ps = s;
-    return ret;
-}
-
-int peek(char **ps, char *es, char *toks) {
-    char *s = *ps;
-    while(s < es && strchr(whitespace, *s)) s++;
-    *ps = s;
-    return *s && strchr(toks, *s);
-}
-
-struct cmd *parseline(char**, char*);
-struct cmd *parsepipe(char**, char*);
-struct cmd *parseexec(char**, char*);
-
-struct cmd* parsecmd(char *s) {
-    char *es = s + strlen(s);
-    struct cmd *cmd = parseline(&s, es);
-    return cmd;
-}
-
-struct cmd* parseline(char **ps, char *es) {
-    struct cmd *cmd = parsepipe(ps, es);
-    if(peek(ps, es, ";")){
-        gettoken(ps, es, 0, 0);
-        cmd = listcmd(cmd, parseline(ps, es));
-    }
-    return cmd;
-}
-
-struct cmd* parsepipe(char **ps, char *es) {
-    struct cmd *cmd = parseexec(ps, es);
-    if(peek(ps, es, "|")){
-        gettoken(ps, es, 0, 0);
-        cmd = pipecmd(cmd, parsepipe(ps, es));
-    }
-    return cmd;
-}
-
-struct cmd* parseredirs(struct cmd *cmd, char **ps, char *es) {
-    int tok; char *q, *eq;
-    while(peek(ps, es, "<>")){
-        tok = gettoken(ps, es, 0, 0);
-        gettoken(ps, es, &q, &eq);
-        *eq = 0; 
-        if(tok == '<') cmd = redircmd(cmd, q, O_RDONLY, 0);
-        else cmd = redircmd(cmd, q, O_WRONLY|O_CREAT, 1);
-    }
-    return cmd;
-}
-
-struct cmd* parseexec(char **ps, char *es) {
-    char *q, *eq;
-    int tok, argc = 0;
-    struct execcmd *cmd;
-    struct cmd *ret = execcmd();
-    cmd = (struct execcmd*)ret;
-
-    ret = parseredirs(ret, ps, es);
-    while(!peek(ps, es, "|)&;")){
-        if((tok=gettoken(ps, es, &q, &eq)) == 0) break;
-        cmd->argv[argc] = q;
-        cmd->eargv[argc] = eq;
-        argc++;
-        ret = parseredirs(ret, ps, es);
-    }
-    cmd->argv[argc] = 0;
-    for(int i=0; i<argc; i++) *cmd->eargv[i] = 0;
-    return ret;
 }

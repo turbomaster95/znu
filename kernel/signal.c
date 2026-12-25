@@ -1,9 +1,11 @@
 #include <proc.h>
 #include <string.h>
 #include <regs.h>
+#include <znu/uaccess.h>
 
 void kernel_signal_raise(process_t* proc, int signum) {
-    if (!proc || signum <= 0 || signum >= 64) return;
+    if (!proc || signum <= 0 || signum >= NSIG) return;
+    if (proc->state == TASK_ZOMBIE) return;
 
     proc->pending_signals |= (1ULL << signum);
 
@@ -13,38 +15,53 @@ void kernel_signal_raise(process_t* proc, int signum) {
 }
 
 void signal_check_and_deliver(registers_t* regs) {
-    if (!current_process || current_process->inside_signal_handler) return;
+    process_t *p = current_process;
+    if (!p || p->inside_signal_handler) return;
 
-    uint64_t actionable = current_process->pending_signals & ~current_process->blocked_signals;
+    uint64_t actionable = p->pending_signals & ~p->blocked_signals;
     if (!actionable) return;
 
     int signum = 0;
-    for (int i = 1; i < 64; i++) {
+    for (int i = 1; i < NSIG; i++) {
         if (actionable & (1ULL << i)) {
             signum = i;
             break;
         }
     }
+    if (!signum) return;
 
-    current_process->pending_signals &= ~(1ULL << signum);
+    p->pending_signals &= ~(1ULL << signum);
 
-    uintptr_t handler = current_process->signal_handlers[signum];
+    uintptr_t handler = p->signal_handlers[signum];
+    uint64_t flags = p->signal_flags[signum];
+
+    if (handler == 1) return;
 
     if (handler == 0) {
-        if (signum == SIGINT || signum == SIGKILL || signum == SIGTERM) {
-            do_exit(signum);
+        if (signum == SIGCHLD || signum == SIGURG || signum == SIGWINCH ||
+            signum == SIGCONT || signum == SIGSTOP || signum == 20 ||
+            signum == 21 || signum == 22) {
             return;
         }
-        return; 
+        do_exit(128 + signum);
+        return;
     }
 
-    current_process->inside_signal_handler = true;
+    p->inside_signal_handler = true;
+    memcpy(&p->saved_user_context, regs, sizeof(registers_t));
 
-    memcpy(&current_process->saved_user_context, regs, sizeof(registers_t));
+    uintptr_t sp = regs->rsp;
+    if ((flags & SA_ONSTACK) && p->sigaltstack_sp && p->sigaltstack_size) {
+        sp = p->sigaltstack_sp + p->sigaltstack_size;
+    }
+    sp = (sp - 128) & ~15ULL;
 
+    uintptr_t *ret_addr = (uintptr_t *)(sp - 8);
+    uintptr_t restorer = (flags & SA_RESTORER) ? p->signal_restorer[signum] : 0;
+    takeout(ret_addr, &restorer, sizeof(restorer));
+
+    regs->rsp = (uint64_t)ret_addr;
     regs->rip = handler;
-
     regs->rdi = (uint64_t)signum;
-
     regs->rax = 0;
 }

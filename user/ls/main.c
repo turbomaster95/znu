@@ -1,39 +1,34 @@
 #include <stdio.h>
 #include <string.h>
 #include <syscall.h>
+#include <help.h>
+
+static const char *HELP =
+    "ls\t[FILE]\tlist directory contents\n"
+    "-h, --help\t\tShow this help and exit\n";
 
 int main(int argc, char** argv) {
-    char path[256];
+    help_register(HELP);
+    if (help_wants(argc, argv)) { help_show("ls"); return 0; }
 
-    // If no argument, list root. Otherwise list argv[1]
-    if (argc < 2) {
-        strcpy(path, "/");
-    } else {
-        strcpy(path, argv[1]);
-    }
+    char path[256];
+    if (argc < 2) strcpy(path, "/");
+    else strcpy(path, argv[1]);
 
     int fd = sys_open(path, 0);
-    if (fd < 0) {
-        printf("ls: cannot access '%s': No such file or directory\n", path);
-        return 1;
-    }
+    if (fd < 0) { printf("ls: cannot access '%s': No such file or directory\n", path); return 1; }
 
-    znu_dirent_t dents[16];
+    uint8_t dents[4096];
     int bytes_read;
-
-    // Keep reading until getdents returns 0
     while ((bytes_read = sys_getdents(fd, dents, sizeof(dents))) > 0) {
-        int count = bytes_read / sizeof(znu_dirent_t);
-        for (int i = 0; i < count; i++) {
-            // ANSI Colors: Blue for dir (1;34), Green for file (1;32)
-            if (dents[i].type == 2) { 
-                printf("\033[1;34m%s\033[0m (dir)\n", dents[i].name);
-            } else {
-                printf("\033[1;32m%s\033[0m [%d bytes]\n", dents[i].name, dents[i].size);
-            }
+        for (int off = 0; off < bytes_read; ) {
+            struct linux_dirent64* d = (struct linux_dirent64*)(dents + off);
+            if (d->d_reclen < 19 || off + d->d_reclen > bytes_read) break;
+            if (d->d_type == DT_DIR) printf("\033[1;34m%s\033[0m (dir)\n", d->d_name);
+            else if (d->d_type == DT_LNK) printf("\033[1;36m%s\033[0m (symlink)\n", d->d_name);
+            else printf("\033[1;32m%s\033[0m\n", d->d_name);
+            off += d->d_reclen;
         }
     }
-
-    // sys_close(fd);
     return 0;
 }

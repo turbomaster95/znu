@@ -1,4 +1,3 @@
-// bsd-ish sysctl
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -6,6 +5,7 @@
 #include <prelude.h>
 #include <proc.h>
 #include <sysctl.h>
+#include <znu/uaccess.h>
 
 extern uint64_t pmm_get_total_pages(void);
 extern uint64_t pmm_get_free_pages(void);
@@ -121,21 +121,13 @@ static long sysctl_apply(const sysctl_entry_t *e,
                          const void *newp, size_t newlen)
 {
     size_t oldlen = 0;
-    if (oldlenp) {
-        if (!is_user_addr(oldlenp, sizeof(size_t))) return -EFAULT;
-        stac();
-        oldlen = *oldlenp;
-        clac();
-    }
+    if (oldlenp && takein(&oldlen, oldlenp, sizeof(size_t)) < 0) return -EFAULT;
 
     if (newp && newlen) {
         if (!e->set) return -EPERM;
         if (newlen > SYSCTL_MAXVAL) return -EINVAL;
-        if (!is_user_addr((void*)newp, newlen)) return -EFAULT;
         char kset[SYSCTL_MAXVAL];
-        stac();
-        memcpy(kset, newp, newlen);
-        clac();
+        if (takein(kset, newp, newlen) < 0) return -EFAULT;
         int r = e->set(kset, newlen);
         if (r < 0) return r;
     }
@@ -150,17 +142,10 @@ static long sysctl_apply(const sysctl_entry_t *e,
         memcpy(kbuf, e->ptr, klen);
     }
 
-    if (oldlenp) {
-        stac();
-        *oldlenp = klen;
-        clac();
-    }
+    if (oldlenp && takeout(oldlenp, &klen, sizeof(size_t)) < 0) return -EFAULT;
     if (oldp && oldlen) {
         size_t n = oldlen < klen ? oldlen : klen;
-        if (!is_user_addr(oldp, n)) return -EFAULT;
-        stac();
-        memcpy(oldp, kbuf, n);
-        clac();
+        return takeout(oldp, kbuf, n) < 0 ? -EFAULT : 0;
     }
     return 0;
 }
@@ -170,11 +155,8 @@ long sys_sysctl(const int *name, unsigned namelen,
                 const void *newp, size_t newlen)
 {
     if (!name || namelen == 0 || namelen > SYSCTL_MAXNAME) return -EINVAL;
-    if (!is_user_addr((void*)name, namelen * sizeof(int))) return -EFAULT;
     int oid[SYSCTL_MAXNAME];
-    stac();
-    memcpy(oid, name, namelen * sizeof(int));
-    clac();
+    if (takein(oid, name, namelen * sizeof(int)) < 0) return -EFAULT;
 
     const sysctl_entry_t *e = find_by_oid(oid, namelen);
     if (!e) return -ENOENT;
@@ -185,18 +167,9 @@ long sys_sysctl_byname(const char *name,
                        void *oldp, size_t *oldlenp,
                        const void *newp, size_t newlen)
 {
-    if (!name) return -EINVAL;
     char kbuf[96];
-    size_t i = 0;
-    stac();
-    for (; i < sizeof(kbuf) - 1; i++) {
-        if (!is_user_addr((void*)&name[i], 1)) { clac(); return -EFAULT; }
-        kbuf[i] = name[i];
-        if (kbuf[i] == '\0') break;
-    }
-    clac();
-    kbuf[i] = '\0';
-
+    int r = takein_str(kbuf, name, sizeof(kbuf));
+    if (r < 0) return r;
     const sysctl_entry_t *e = find_by_name(kbuf);
     if (!e) return -ENOENT;
     return sysctl_apply(e, oldp, oldlenp, newp, newlen);

@@ -7,6 +7,7 @@
 #include <syscall.h>
 #include <gdt.h>
 #include <regs.h>
+#include <znu/uaccess.h>
 
 extern uint64_t* vmm_create_user_pml4(void);
 extern uintptr_t vmm_virt_to_phys(uint64_t *pml4, uintptr_t virt);
@@ -31,7 +32,7 @@ static bool proc_api_allowed(process_t *cur)
 {
     if (!cur) return false;
     if (cur->pid == 1) return true;
-    if (cur->exec_flags & (1ULL << 1)) return true;  // JO_F_SERVER
+    if (cur->exec_flags & (1ULL << 1)) return true;
     return false;
 }
 
@@ -42,7 +43,7 @@ static int proc_handle_alloc(process_t *proc, uint64_t owner)
             proc_handles[i].used = true;
             proc_handles[i].proc = proc;
             proc_handles[i].owner_pid = owner;
-            return i + 1;  // 1-based handle
+            return i + 1;
         }
     }
     return -1;
@@ -65,8 +66,6 @@ static void proc_handle_free(proc_handle_t *h)
     h->owner_pid = 0;
 }
 
-// Tear down a staged process that was never made runnable (not in the process
-// * table, so the scheduler will never reap it for us).
 static void staged_destroy(process_t *proc)
 {
     if (!proc) return;
@@ -78,8 +77,6 @@ static void staged_destroy(process_t *proc)
     kfree(proc);
 }
 
-// Called from process_destroy(): reap any half-built handles still owned by a
-// * dying server (DESIGNNOW.md pitfall: elfd crash must not leak staged procs).
 void proc_api_process_exit(uint64_t pid)
 {
     for (int i = 0; i < MAX_PROC_HANDLES; i++) {
@@ -164,14 +161,11 @@ long sys_proc_new(void)
 static uint64_t prot_to_pte(uint64_t prot)
 {
     uint64_t pte = PTE_PRESENT | PTE_USER;
-    if (prot & 0x2) pte |= PTE_WRITABLE;  // PROT_WRITE
-    if (!(prot & 0x4) && nx_supported) pte |= PTE_NX;  // !PROT_EXEC
+    if (prot & 0x2) pte |= PTE_WRITABLE;
+    if (!(prot & 0x4) && nx_supported) pte |= PTE_NX;
     return pte;
 }
 
-// proc_map(handle, uva, len, prot, src_user_ptr, src_len)
-// * Maps [uva, uva+len) as zeroed user pages with @prot. If @src_ptr != 0, copies
-// * @src_len bytes from the caller's address space into the target mapping.
 long sys_proc_map(int handle, uint64_t uva, uint64_t len, uint64_t prot,
                   uint64_t src_ptr, uint64_t src_len)
 {
@@ -183,9 +177,7 @@ long sys_proc_map(int handle, uint64_t uva, uint64_t len, uint64_t prot,
     if (uva + len < uva) return -EINVAL;
     if (uva + len >= 0x0000800000000000ULL) return -EINVAL;
     if (src_len > len) return -EINVAL;
-    if (src_ptr) {
-        if (src_ptr >= 0x0000800000000000ULL || src_ptr + src_len > 0x0000800000000000ULL) return -EFAULT;
-    }
+    if (src_ptr && !user_range_ok((const void*)src_ptr, src_len)) return -EFAULT;
 
     uint64_t pte_flags = prot_to_pte(prot);
     uint64_t page = uva & ~0xFFFULL;
@@ -202,20 +194,24 @@ long sys_proc_map(int handle, uint64_t uva, uint64_t len, uint64_t prot,
     }
 
     if (src_ptr && src_len) {
-        stac();
-        uint8_t *src = (uint8_t*)src_ptr;
+        uint8_t kbuf[4096];
         uint64_t copied = 0;
         while (copied < src_len) {
-            uintptr_t dst_va = (uintptr_t)(uva + copied);
-            uintptr_t phys = vmm_virt_to_phys(proc->pml4, dst_va);
-            if (!phys) { clac(); return -EFAULT; }
-            size_t page_off = dst_va & 0xFFFULL;
-            size_t chunk = 0x1000 - page_off;
-            if (chunk > (size_t)(src_len - copied)) chunk = (size_t)(src_len - copied);
-            memcpy((void *)(phys + hhdm_offset), src + copied, chunk);
+            size_t chunk = (size_t)(src_len - copied);
+            if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+            if (takein(kbuf, (const uint8_t*)src_ptr + copied, chunk) < 0) return -EFAULT;
+            size_t off = 0;
+            while (off < chunk) {
+                uintptr_t dst_va = (uintptr_t)(uva + copied + off);
+                uintptr_t phys = vmm_virt_to_phys(proc->pml4, dst_va);
+                if (!phys) return -EFAULT;
+                size_t part = 0x1000 - (dst_va & 0xFFFULL);
+                if (part > chunk - off) part = chunk - off;
+                memcpy((void *)(phys + hhdm_offset), kbuf + off, part);
+                off += part;
+            }
             copied += chunk;
         }
-        clac();
     }
     return 0;
 }
@@ -258,18 +254,9 @@ long sys_proc_set_meta(int handle, uint64_t entry, uint64_t rsp, uint64_t brk_st
     proc->brk_start = (uintptr_t)brk_start;
     proc->brk = (uintptr_t)brk_start;
 
-    // name for ps
-    if (uname && (uintptr_t)uname < 0x0000800000000000ULL) {
+    if (uname && user_range_ok(uname, 1)) {
         char kbuf[64];
-        size_t i = 0;
-        stac();
-        for (; i < sizeof(kbuf) - 1; i++) {
-            if ((uintptr_t)&uname[i] >= 0x0000800000000000ULL) break;
-            kbuf[i] = uname[i];
-            if (kbuf[i] == '\0') break;
-        }
-        clac();
-        kbuf[i] = '\0';
+        takein_str(kbuf, uname, sizeof(kbuf));
         const char *base = strrchr(kbuf, '/');
         base = base ? base + 1 : kbuf;
         strncpy(proc->name, base, sizeof(proc->name) - 1);
@@ -288,10 +275,8 @@ long sys_proc_start(int handle)
     if (!h) return -EBADF;
     process_t *proc = h->proc;
 
-    // basic sanity
     if (!proc->entry || !proc->stack_top) return -EINVAL;
 
-    // stdio
     for (int i = 0; i < MAX_FILES; i++) proc->files[i] = NULL;
     extern vfs_file_t* tty_open_file(int tty_index, int flags);
     proc->files[0] = tty_open_file(0, O_RDONLY);
@@ -302,13 +287,10 @@ long sys_proc_start(int handle)
     if (add_process(proc) < 0) return -ENOMEM;
 
     uint64_t pid = proc->pid;
-    proc_handle_free(h);  // handle consumed
+    proc_handle_free(h);
     return (long)pid;
 }
 
-// Atomically swap the staged image into @cur. Shared by the public
-// * proc_exec_commit syscall (server commits itself) and the kernel-side ELF
-// * exec handoff (kernel commits the original execve caller using elfd's handle).
 static int staged_commit(process_t *cur, proc_handle_t *h, registers_t *regs)
 {
     process_t *staged = h->proc;
@@ -317,7 +299,6 @@ static int staged_commit(process_t *cur, proc_handle_t *h, registers_t *regs)
     if (!cur) return -ESRCH;
     uint64_t *old_pml4 = cur->pml4;
 
-    // close fds >2 like exec
     for (int i = 3; i < MAX_FILES; i++) {
         if (cur->files[i]) { vfse_close(i); cur->files[i] = NULL; }
     }
@@ -348,18 +329,16 @@ static int staged_commit(process_t *cur, proc_handle_t *h, registers_t *regs)
     cpu_contexts[cpu].kernel_stack = cur->kstack_top;
     if (cpu == 0) main_cpu_context.kernel_stack = cur->kstack_top;
 
-    if (cur->tls_base) {
+    {
         uint64_t fs = cur->tls_base;
         __asm__ volatile("wrmsr" : : "c"(0xC0000100U), "a"((uint32_t)fs), "d"((uint32_t)(fs >> 32)) : "memory");
     }
 
-    // free staged shell (not in process table; pml4 now belongs to cur)
     proc_handle_free(h);
-    staged->pml4 = NULL;  // transferred to cur above
+    staged->pml4 = NULL;
     if (staged->kstack_top) kfree((void*)(staged->kstack_top - 32768));
     kfree(staged);
 
-    // update current regs so syscall return goes to new image
     regs->rip = cur->entry;
     regs->rsp = cur->stack_top;
     regs->rax = 0;
@@ -369,7 +348,6 @@ static int staged_commit(process_t *cur, proc_handle_t *h, registers_t *regs)
     return 0;
 }
 
-// Public syscall: an elfd process commits a staged image over itself.
 long sys_proc_exec_commit(int handle, registers_t *regs)
 {
     if (!current_process || !proc_api_allowed(current_process)) return -EPERM;
@@ -378,9 +356,6 @@ long sys_proc_exec_commit(int handle, registers_t *regs)
     return staged_commit(current_process, h, regs);
 }
 
-// Kernel-side ELF exec handoff: the caller is the process that called execve;
-// * @handle belongs to elfd, which built the staged image and sent us the id.
-// * No owner check here (kernel is the trusted intermediary).
 long proc_api_commit_handle(int handle, registers_t *regs)
 {
     if (!current_process) return -ESRCH;

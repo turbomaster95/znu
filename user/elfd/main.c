@@ -98,6 +98,7 @@ int main(void)
         return 1;
     }
     if (pid != 0) {
+        while (zipc_lookup("elfd") < 0) { }
         printf("elfd: ready (ELF loader service), daemon pid=%d\n", pid);
         return 0;
     }

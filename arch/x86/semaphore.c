@@ -31,7 +31,8 @@ void semaphore_wait(semaphore_t *sem) {
             return;
         }
         
-        current_process->state = TASK_WAITING;
+        current_process->state = TASK_SLEEPING;
+        current_process->sleep_deadline = get_timer_ticks() + 1;
         spinlock_irq_restore(&sem->lock, flags);
         sleep(1);
     }

@@ -157,32 +157,40 @@ int fat32_vfs_readdir(vfs_node_t* node, uint32_t start_index, void* buf, size_t 
     if (node->type != VFS_DIRECTORY || !node->data) return -1;
 
     DIR* dir = (DIR*)node->data;
-    znu_dirent_t* user_ents = (znu_dirent_t*)buf;
-    size_t max_ents = count / sizeof(znu_dirent_t);
-    
+    uint8_t* out = (uint8_t*)buf;
+
     f_readdir(dir, NULL);
-    
+
     uint32_t current_idx = 0;
-    size_t user_idx = 0;
+    size_t total = 0;
     FILINFO fno;
 
-    while (user_idx < max_ents) {
+    while (1) {
         FRESULT res = f_readdir(dir, &fno);
-        if (res != FR_OK || fno.fname[0] == 0) break; /* End of directory loop */
+        if (res != FR_OK || fno.fname[0] == 0) break;
 
         if (current_idx < start_index) {
             current_idx++;
             continue;
         }
 
-        /* Map metadata components */
-        strncpy(user_ents[user_idx].name, fno.fname, 127);
-        user_ents[user_idx].type = (fno.fattrib & AM_DIR) ? VFS_DIRECTORY : VFS_FILE;
-        user_ents[user_idx].size = fno.fsize;
+        size_t namelen = strlen(fno.fname);
+        if (namelen >= 480) namelen = 479;
+        unsigned short reclen = (unsigned short)((19 + namelen + 1 + 7) & ~7);
+        if (total + reclen > count) break;
 
-        user_idx++;
+        uint8_t rec[512] = {0};
+        struct linux_dirent64* dent = (struct linux_dirent64*)rec;
+        dent->d_ino = current_idx + 1;
+        dent->d_off = current_idx + 1;
+        dent->d_reclen = reclen;
+        dent->d_type = (fno.fattrib & AM_DIR) ? DT_DIR : DT_REG;
+        memcpy(dent->d_name, fno.fname, namelen);
+
+        memcpy(out + total, rec, reclen);
+        total += reclen;
         current_idx++;
     }
 
-    return (int)(user_idx * sizeof(znu_dirent_t));
+    return (int)total;
 }

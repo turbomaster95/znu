@@ -207,6 +207,24 @@ registers_t* k_exception_handler(registers_t *regs) {
 	    // do nothing here, this will wake up the AP's
 	    serial_putchar('W');
 	    lapic_eoi();
+    } else if (int_no == 44) {
+        for (;;) {
+            uint8_t status = inb(0x64);
+            if (!(status & 1) || !(status & 0x20)) break;
+            uint8_t b = inb(0x60);
+            static uint8_t pkt[3];
+            static int idx = 0;
+            if (idx != 0 || (b & 0x08)) {
+                pkt[idx++] = b;
+                if (idx == 3) {
+                    keyboard_push_mouse_packet(pkt[0], pkt[1], pkt[2]);
+                    idx = 0;
+                }
+            }
+        }
+        outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+        lapic_eoi();
     } else if (int_no >= 32 && int_no <= 47 && int_no != 33) {
 	if (interrupt_handlers[int_no] != NULL) {
             interrupt_handlers[int_no](regs);

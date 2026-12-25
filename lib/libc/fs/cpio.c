@@ -62,7 +62,7 @@ void cpio_parse(void *addr) {
 
 	if (file_type == 0x8000) { // Regular file
             vfs_register_file(path_buf, (uintptr_t)data, filesize);
-            vfs_node_t* node = vfs_path_to_node(path_buf);
+            vfs_node_t* node = vfs_path_to_node_nofollow(path_buf);
             if (node) {
                 node->type = VFS_FILE;
                 node->mode = mode & 0xFFF;
@@ -78,7 +78,7 @@ void cpio_parse(void *addr) {
 
             vfse_symlink(target_path, path_buf);
 
-            vfs_node_t* node = vfs_path_to_node(path_buf);
+            vfs_node_t* node = vfs_path_to_node_nofollow(path_buf);
             if (node) {
                 node->type = VFS_SYMLINK;
                 node->mode = mode & 0xFFF;
@@ -86,8 +86,12 @@ void cpio_parse(void *addr) {
                 node->gid = gid;
             }
         } else if (file_type == 0x4000) { // Directory
-            vfs_register_file(path_buf, 0, 0);
-            vfs_node_t* node = vfs_path_to_node(path_buf);
+            // Keep kernel-provided roots (devfs/procfs) and their entries intact.
+            vfs_node_t* node = vfs_path_to_node_nofollow(path_buf);
+            if (!node) {
+                vfs_register_file(path_buf, 0, 0);
+                node = vfs_path_to_node_nofollow(path_buf);
+            }
             if (node) {
                 node->type = VFS_DIRECTORY;
                 node->mode = mode & 0xFFF;

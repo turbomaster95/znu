@@ -75,6 +75,7 @@ uintptr_t vmm_virt_to_phys(uint64_t* pml4, uintptr_t virt) {
 }
 
 void init_vmm(struct limine_memmap_response* memmap) {
+    (void)memmap;
     p_info("vmm", "Initializing Virtual Memory Manager...");
 
     kernel_pml4 = (uint64_t*)PHYS_TO_VIRT(palloc_zero());
@@ -93,53 +94,13 @@ void init_vmm(struct limine_memmap_response* memmap) {
         }
     }
 
-    extern void syscall_entry(void);
-    uintptr_t entry_phys = vmm_virt_to_phys(boot_pml4, (uintptr_t)syscall_entry);
-    uintptr_t ctx_phys = vmm_virt_to_phys(boot_pml4, (uintptr_t)&main_cpu_context);
-
-    extern void syscall_handler(uint64_t);
-    uintptr_t handler_phys = vmm_virt_to_phys(boot_pml4, (uintptr_t)syscall_handler);
-
-    uintptr_t stack_phys = vmm_virt_to_phys(boot_pml4, (uintptr_t)main_cpu_context.kernel_stack - 8);
-
-    map_page(kernel_pml4, 
-         PAGE_ALIGN_DOWN(main_cpu_context.kernel_stack - 8), 
-         PAGE_ALIGN_DOWN(stack_phys), 
-         PTE_PRESENT | PTE_WRITABLE);
-
-    p_debug("vmm", "Explicitly mapped kernel stack at %p (Phys: %p)", 
-        main_cpu_context.kernel_stack, stack_phys);
-
-    map_page(kernel_pml4, (uintptr_t)syscall_handler, handler_phys, PTE_PRESENT);
-    map_page(kernel_pml4, (uintptr_t)syscall_entry, entry_phys, PTE_PRESENT);
-    map_page(kernel_pml4, (uintptr_t)&main_cpu_context, ctx_phys, PTE_PRESENT | PTE_WRITABLE);
-
-    // uintptr_t stack_phys = vmm_virt_to_phys(boot_pml4, stack_top_address);
-    // map_page(kernel_pml4, stack_top_address, stack_phys, PTE_PRESENT | PTE_WRITABLE | PTE_USER);
-
-    map_page(kernel_pml4, hhdm_offset, 0, PTE_PRESENT | PTE_WRITABLE);
-    p_debug("vmm", "Force-mapped HHDM base (page 0)");
-
-    p_debug("vmm", "Mapping HHDM regions into new table...");
-    for (uint64_t i = 0; i < memmap->entry_count; i++) {
-        struct limine_memmap_entry* entry = memmap->entries[i];
-        
-        vmm_map_region(
-            kernel_pml4, 
-            entry->base + hhdm_offset, 
-            entry->base, 
-            PAGE_ALIGN_UP(entry->length), 
-            PTE_WRITABLE
-        );
-    }
-
     p_debug("vmm", "Mapping common MMIO range (0xFD000000 - 0xFFFFFFFF)...");
     vmm_map_region(
         kernel_pml4,
         0xfd000000 + hhdm_offset,
         0xfd000000,
-        0x03000000, // 48MB covering HPET, LAPIC, and I/O APICs
-        PTE_WRITABLE | PTE_CACHE_DISABLE // Cache disable is safer for MMIO
+        0x03000000,
+        PTE_WRITABLE | PTE_CACHE_DISABLE
     );
 
     vmm_switch(kernel_pml4);

@@ -1,48 +1,24 @@
 #include <stdio.h>
-#include <stdint.h>
-#include <fcntl.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include <sys/mman.h>
+#include <syscall.h>
+#include <help.h>
+
+static const char *HELP =
+    "insmod\tFILE\tload a kernel module from a file\n"
+    "-h, --help\t\tShow this help and exit\n";
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        printf("Usage: insmod <module.ko>\n");
-        return 1;
-    }
-
-    printf("DEBUG: argv address: %p\n", argv);
-    printf("DEBUG: argv[0] value (the pointer): %p\n", argv[0]);
-    printf("DEBUG: argv[1] value (the pointer): %p\n", argv[1]);
-
-    printf("DEBUG: Attempting to open path: '%s'\n", argv[1]);
-
-    char *ptr = argv[1];
-    printf("DEBUG: Raw bytes at %p: %02x %02x %02x %02x\n", ptr, ptr[0], ptr[1], ptr[2], ptr[3]);
-
-    printf("DEBUG: Checking memory at %p\n", argv[1]);
-
-    volatile uint64_t *vptr = (volatile uint64_t *)argv[1];
-    printf("DEBUG: Memory content: %lx\n", *vptr);
-
-    int fd = open(argv[1], O_RDONLY);
-    if (fd < 0) {
-        perror("Failed to open module");
-        return 1;
-    }
-
-    /* finit_module(fd, params, flags) */
-    /* params can be "" for no arguments */
-    long ret = syscall(SYS_finit_module, fd, "", 0);
-
-    if (ret != 0) {
-        perror("insmod failed");
-        close(fd);
-        return 1;
-    }
-
-    printf("Module loaded successfully.\n");
-    close(fd);
+    help_register(HELP);
+    if (help_wants(argc, argv)) { help_show("insmod"); return 0; }
+    if (argc < 2) { printf("usage: insmod <module.zkm>\n"); return 1; }
+    const char *path = argv[1];
+    int fd = sys_open(path, 0);
+    if (fd < 0) { printf("insmod: cannot open %s\n", path); return 1; }
+    char buf[256 * 1024];
+    int n = sys_read(fd, buf, sizeof(buf));
+    sys_close(fd);
+    if (n <= 0) { printf("insmod: cannot read %s\n", path); return 1; }
+    int ret = sys_insmod(buf, n);
+    if (ret < 0) { printf("insmod: failed to load %s (err %d)\n", path, ret); return 1; }
+    printf("insmod: loaded %s\n", path);
     return 0;
 }

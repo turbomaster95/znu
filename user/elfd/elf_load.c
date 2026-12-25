@@ -1,9 +1,4 @@
 //
-// * elf_load.c - userspace ELF loader for elfd.
-// *
-// * No kernel headers, no direct PML4/HHDM access: the image is assembled in a
-// * staged process through the proc_* syscalls, then either started (spawn) or
-// * handed back to the kernel as a handle (exec).
 //
 #include <stdint.h>
 #include <stddef.h>
@@ -16,7 +11,6 @@
 #include <errno.h>
 #include <proc.h>
 
-// Minimal ELF64 definitions (keep independent of the kernel's elf.h).
 typedef struct {
     unsigned char e_ident[16];
     uint16_t e_type, e_machine;
@@ -35,16 +29,21 @@ typedef struct {
 #define ET_DYN         3
 #define EM_X86_64      62
 #define PT_LOAD        1
+#define PT_DYNAMIC     2
+#define PT_INTERP      3
 #define PT_TLS         4
+#define PT_PHDR        6
 #define PT_GNU_RELRO   0x6474e552u
 #define PF_X           1
 #define PF_W           2
 #define PF_R           4
 
 #define STACK_BASE  0x00007ffff0000000ULL
-#define STACK_PAGES 64
+#define STACK_PAGES 256
 #define STACK_TOP   (STACK_BASE + ((uint64_t)STACK_PAGES << 12))
 #define TLS_BASE    0x00007ffff6000000ULL
+#define MAIN_BASE   0x0000555555540000ULL
+#define INTERP_BASE 0x00007f0000000000ULL
 
 #ifndef AT_NULL
 #define AT_NULL 0
@@ -71,7 +70,6 @@ typedef struct {
     (sp) -= 8; *(uint64_t*)((buf) + (sp)) = (uint64_t)(v); \
     (sp) -= 8; *(uint64_t*)((buf) + (sp)) = (uint64_t)(t); \
 } while (0)
-
 
 static uint8_t *read_whole_file(const char *path, uint64_t *size_out)
 {
@@ -106,7 +104,6 @@ static uint8_t *read_whole_file(const char *path, uint64_t *size_out)
     return buf;
 }
 
-
 static void push_bytes(uint8_t *buf, uintptr_t *sp, const void *src, size_t n)
 {
     *sp -= n;
@@ -119,12 +116,11 @@ static void push_u64(uint8_t *buf, uintptr_t *sp, uint64_t v)
     push_bytes(buf, sp, &v, sizeof v);
 }
 
-// Build the initial process stack in a local buffer, then copy it into the
-// * staged process with proc_map(). Returns the final user-space RSP.
 static uintptr_t build_stack(int h, char **argv, char **envp,
                              uintptr_t entry, uintptr_t phdr,
                              uint16_t phentsize, uint16_t phnum,
-                             const char *execfn)
+                             const char *execfn,
+                             uintptr_t at_base, uintptr_t at_entry)
 {
     enum { BUFSIZE = 32768 };
     uint8_t *buf = malloc(BUFSIZE);
@@ -172,9 +168,9 @@ static uintptr_t build_stack(int h, char **argv, char **envp,
     uint64_t u_random = STACK_TOP - (BUFSIZE - sp);
 
     int n_auxv = 17 + (u_execfn ? 1 : 0);
-    int total_slots = n_auxv + (envc + 1) + (argc + 1) + 1;
-    if (total_slots & 1) sp -= 8;
+    int total_slots = n_auxv * 2 + (envc + 1) + (argc + 1) + 1;
     sp &= ~0xFULL;
+    if (total_slots & 1) sp -= 8;
 
     PUSH_AUXV(buf, sp, AT_NULL,    0);
     PUSH_AUXV(buf, sp, AT_PLATFORM, u_platform);
@@ -187,10 +183,10 @@ static uintptr_t build_stack(int h, char **argv, char **envp,
     PUSH_AUXV(buf, sp, AT_UID,     0);
     PUSH_AUXV(buf, sp, AT_CLKTCK,  100);
     PUSH_AUXV(buf, sp, AT_FLAGS,   0);
-    PUSH_AUXV(buf, sp, AT_BASE,    0);
+    PUSH_AUXV(buf, sp, AT_BASE,    at_base);
     PUSH_AUXV(buf, sp, AT_HWCAP,   0);
     PUSH_AUXV(buf, sp, AT_PAGESZ,  4096);
-    PUSH_AUXV(buf, sp, AT_ENTRY,   entry);
+    PUSH_AUXV(buf, sp, AT_ENTRY,   at_entry);
     PUSH_AUXV(buf, sp, AT_PHENT,   phentsize);
     PUSH_AUXV(buf, sp, AT_PHNUM,   phnum);
     PUSH_AUXV(buf, sp, AT_PHDR,    phdr);
@@ -216,12 +212,98 @@ static uintptr_t build_stack(int h, char **argv, char **envp,
     return (uintptr_t)rsp;
 }
 
-//
-// * Load an ELF file into a staged process.
-// * for_exec == 0: start it, *out = pid.
-// * for_exec != 0: leave staged, *out = proc handle for kernel exec handoff.
-// * Returns 0 or -errno.
-//
+typedef struct {
+    uint64_t relro_start, relro_end;
+    uint64_t tls_off, tls_filesz, tls_memsz;
+    uint64_t brk;
+    uint64_t entry;
+} image_info_t;
+
+static int valid_ehdr(const uint8_t *data, uint64_t size, Ehdr **out_eh,
+                      Phdr **out_ph, uint64_t *out_end)
+{
+    if (size < sizeof(Ehdr)) return -ENOEXEC;
+    Ehdr *eh = (Ehdr *)data;
+    if (memcmp(eh->e_ident, "\177ELF", 4) || eh->e_ident[4] != 2 ||
+        eh->e_machine != EM_X86_64 ||
+        (eh->e_type != ET_EXEC && eh->e_type != ET_DYN))
+        return -ENOEXEC;
+    if (!eh->e_phnum || eh->e_phentsize < sizeof(Phdr)) return -ENOEXEC;
+    uint64_t phend = eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize;
+    if (phend < eh->e_phoff || phend > size) return -ENOEXEC;
+    *out_eh = eh;
+    *out_ph = (Phdr *)(data + eh->e_phoff);
+    *out_end = phend;
+    return 0;
+}
+
+static int map_image(int h, const uint8_t *data, uint64_t size, Ehdr *eh,
+                     uint64_t bias, int apply_relro, image_info_t *info)
+{
+    memset(info, 0, sizeof(*info));
+    info->entry = bias + eh->e_entry;
+    Phdr *ph = (Phdr *)(data + eh->e_phoff);
+    uint64_t max_end = 0;
+
+    for (int i = 0; i < eh->e_phnum; i++) {
+        Phdr *p = (Phdr *)((uint8_t *)ph + (uint64_t)i * eh->e_phentsize);
+        if (p->p_type == PT_GNU_RELRO) {
+            info->relro_start = bias + p->p_vaddr;
+            info->relro_end = info->relro_start + p->p_memsz;
+            continue;
+        }
+        if (p->p_type == PT_TLS) {
+            info->tls_off = p->p_offset;
+            info->tls_filesz = p->p_filesz;
+            info->tls_memsz = p->p_memsz;
+            continue;
+        }
+        if (p->p_type != PT_LOAD) continue;
+        if (p->p_filesz > p->p_memsz || p->p_offset + p->p_filesz > size)
+            return -ENOEXEC;
+
+        uint64_t prot = PROC_PROT_READ;
+        if (p->p_flags & PF_W) prot |= PROC_PROT_WRITE;
+        if (p->p_flags & PF_X) prot |= PROC_PROT_EXEC;
+
+        uint64_t vaddr = bias + p->p_vaddr;
+        uint64_t map_start = vaddr & ~0xFFFULL;
+        uint64_t end = bias + p->p_vaddr + p->p_memsz;
+        if (end > max_end) max_end = end;
+        uint64_t map_len = ((end + 0xFFFULL) & ~0xFFFULL) - map_start;
+
+        if (proc_map(h, map_start, map_len, prot, NULL, 0) < 0)
+            return -ENOMEM;
+        if (p->p_filesz &&
+            proc_map(h, vaddr, p->p_filesz, prot, data + p->p_offset,
+                     p->p_filesz) < 0)
+            return -ENOMEM;
+    }
+
+    if (apply_relro && info->relro_end > info->relro_start &&
+        proc_protect(h, info->relro_start, info->relro_end - info->relro_start,
+                     PROC_PROT_READ) < 0)
+        return -ENOMEM;
+
+    info->brk = (max_end + 0xFFFULL) & ~0xFFFULL;
+    return 0;
+}
+
+static void map_tls(int h, const uint8_t *data, image_info_t *info)
+{
+    if (!info->tls_memsz) return;
+    uint64_t total = (info->tls_memsz + 16 + 0xFFFULL) & ~0xFFFULL;
+    if (proc_map(h, TLS_BASE, total, PROC_PROT_READ | PROC_PROT_WRITE,
+                 NULL, 0) < 0) return;
+    if (info->tls_filesz)
+        proc_map(h, TLS_BASE, info->tls_filesz, PROC_PROT_READ | PROC_PROT_WRITE,
+                 data + info->tls_off, info->tls_filesz);
+    uint64_t tcb = TLS_BASE + ((info->tls_memsz + 7) & ~7ULL);
+    uint64_t self[2] = { tcb, 0 };
+    proc_map(h, tcb, 16, PROC_PROT_READ | PROC_PROT_WRITE, self, 16);
+    proc_set_tls(h, tcb);
+}
+
 int elfd_load_elf(const char *path, char **argv, char **envp,
                   int for_exec, uint64_t *out)
 {
@@ -234,141 +316,121 @@ int elfd_load_elf(const char *path, char **argv, char **envp,
 
     int ret = -ENOEXEC;
     int h = -1;
+    uint8_t *idata = NULL;
 
-    if (size < sizeof(Ehdr)) {
-        goto done;
-    }
-    Ehdr *eh = (Ehdr *)data;
-    if (memcmp(eh->e_ident, "\177ELF", 4) || eh->e_ident[4] != 2 ||
-        eh->e_machine != EM_X86_64 ||
-        (eh->e_type != ET_EXEC && eh->e_type != ET_DYN)) {
-        goto done;
-    }
-    if (!eh->e_phnum || eh->e_phentsize < sizeof(Phdr)) {
-        goto done;
-    }
+    Ehdr *eh;
+    Phdr *ph;
+    uint64_t phend;
+    if (valid_ehdr(data, size, &eh, &ph, &phend) < 0) goto done;
 
-    Phdr *ph = (Phdr *)(data + eh->e_phoff);
-    if ((uint64_t)eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize > size) {
-        goto done;
-    }
-
-    uint64_t bias = (eh->e_type == ET_DYN) ? 0x0000555555540000ULL : 0;
-    h = proc_new();
-    if (h < 0) { 
-        ret = h; 
-        goto done; 
-    }
-
-    uint64_t relro_start = 0, relro_end = 0;
-    uint64_t tls_off = 0, tls_filesz = 0, tls_memsz = 0;
-
+    char interp[256];
+    interp[0] = '\0';
     for (int i = 0; i < eh->e_phnum; i++) {
-        Phdr *p = (Phdr *)((uint8_t *)ph + i * eh->e_phentsize);
-        if (p->p_type == PT_GNU_RELRO) {
-            relro_start = bias + p->p_vaddr;
-            relro_end = relro_start + p->p_memsz;
-            continue;
-        }
-        if (p->p_type == PT_TLS) {
-            tls_off = p->p_offset;
-            tls_filesz = p->p_filesz;
-            tls_memsz = p->p_memsz;
-            continue;
-        }
-        if (p->p_type != PT_LOAD) continue;
-        if (p->p_filesz > p->p_memsz || p->p_offset + p->p_filesz > size) {
-            goto fail;
-        }
+        Phdr *p = (Phdr *)((uint8_t *)ph + (uint64_t)i * eh->e_phentsize);
+        if (p->p_type != PT_INTERP) continue;
+        if (p->p_offset + p->p_filesz > size || p->p_filesz >= sizeof(interp))
+            goto done;
+        memcpy(interp, data + p->p_offset, (size_t)p->p_filesz);
+        interp[p->p_filesz] = '\0';
+        break;
+    }
 
-        uint64_t prot = PROC_PROT_READ;
-        if (p->p_flags & PF_W) prot |= PROC_PROT_WRITE;
-        if (p->p_flags & PF_X) prot |= PROC_PROT_EXEC;
+    uint64_t bias = (eh->e_type == ET_DYN) ? MAIN_BASE : 0;
+    h = proc_new();
+    if (h < 0) { ret = h; goto done; }
 
-        uint64_t vaddr = bias + p->p_vaddr;
-        uint64_t map_start = vaddr & ~0xFFFULL;
-        uint64_t map_len = ((vaddr + p->p_memsz + 0xFFFULL) & ~0xFFFULL) - map_start;
+    image_info_t info;
+    int mr = map_image(h, data, size, eh, bias, !interp[0], &info);
+    if (mr < 0) { ret = mr; goto fail; }
 
-        if (proc_map(h, map_start, map_len, prot, NULL, 0) < 0) {
-            goto fail;
-        }
-        if (p->p_filesz &&
-            proc_map(h, vaddr, p->p_filesz, prot, data + p->p_offset,
-                     p->p_filesz) < 0) {
-            goto fail;
+    uint64_t phdr_addr = bias + eh->e_phoff;
+    for (int i = 0; i < eh->e_phnum; i++) {
+        Phdr *p = (Phdr *)((uint8_t *)ph + (uint64_t)i * eh->e_phentsize);
+        if (p->p_type == PT_PHDR) {
+            phdr_addr = bias + p->p_vaddr;
+            break;
         }
     }
 
-    if (relro_end > relro_start &&
-        proc_protect(h, relro_start, relro_end - relro_start,
-                     PROC_PROT_READ) < 0) {
-        goto fail;
+    int phdr_mapped = 0;
+    uint64_t phdr_len = (uint64_t)eh->e_phnum * eh->e_phentsize;
+    for (int i = 0; i < eh->e_phnum; i++) {
+        Phdr *p = (Phdr *)((uint8_t *)ph + (uint64_t)i * eh->e_phentsize);
+        if (p->p_type == PT_LOAD &&
+            phdr_addr >= bias + p->p_vaddr &&
+            phdr_addr + phdr_len <= bias + p->p_vaddr + p->p_filesz) {
+            phdr_mapped = 1;
+            break;
+        }
     }
+    if (!phdr_mapped) {
+        uint64_t page = phdr_addr & ~0xFFFULL;
+        uint64_t len = ((phdr_addr + phdr_len + 0xFFFULL) & ~0xFFFULL) - page;
+        if (proc_map(h, page, len, PROC_PROT_READ | PROC_PROT_WRITE, NULL, 0) < 0 ||
+            proc_map(h, phdr_addr, phdr_len, PROC_PROT_READ | PROC_PROT_WRITE,
+                     (uint8_t *)ph + eh->e_phoff, phdr_len) < 0) {
+            ret = -ENOMEM;
+            goto fail;
+        }
+    }
+    uint64_t at_entry = bias + eh->e_entry;
+    uint64_t start_entry = at_entry;
+    uint64_t at_base = 0;
 
-    if (tls_memsz) {
-        uint64_t total = (tls_memsz + 16 + 0xFFFULL) & ~0xFFFULL;
-        if (proc_map(h, TLS_BASE, total, PROC_PROT_READ | PROC_PROT_WRITE,
-                     NULL, 0) < 0) {
+    if (interp[0]) {
+        uint64_t isize = 0;
+        idata = read_whole_file(interp, &isize);
+        if (!idata) {
+            printf("elfd: interpreter not found: %s\n", interp);
+            ret = -ENOENT;
             goto fail;
         }
-        if (tls_filesz &&
-            proc_map(h, TLS_BASE, tls_filesz, PROC_PROT_READ | PROC_PROT_WRITE,
-                     data + tls_off, tls_filesz) < 0) {
+        Ehdr *ieh;
+        Phdr *iph;
+        uint64_t iphend;
+        if (valid_ehdr(idata, isize, &ieh, &iph, &iphend) < 0) {
+            printf("elfd: bad interpreter ELF: %s\n", interp);
+            ret = -ENOEXEC;
             goto fail;
         }
-        uint64_t tcb = TLS_BASE + ((tls_memsz + 7) & ~7ULL);
-        uint64_t self[2] = { tcb, 0 };
-        if (proc_map(h, tcb, 16, PROC_PROT_READ | PROC_PROT_WRITE,
-                     self, 16) < 0) {
-            goto fail;
-        }
-        if (proc_set_tls(h, tcb) < 0) {
-            goto fail;
-        }
+        uint64_t ibias = (ieh->e_type == ET_DYN) ? INTERP_BASE : 0;
+        image_info_t iinfo;
+        int ir = map_image(h, idata, isize, ieh, ibias, 0, &iinfo);
+        if (ir < 0) { ret = ir; goto fail; }
+        at_base = ibias;
+        start_entry = ibias + ieh->e_entry;
+    } else {
+        map_tls(h, data, &info);
     }
 
     uintptr_t rsp = build_stack(h, argv, envp,
-                                bias + eh->e_entry,
-                                bias + eh->e_phoff,
+                                at_entry, phdr_addr,
                                 eh->e_phentsize, eh->e_phnum,
-                                (argv && argv[0]) ? argv[0] : path);
-    if (!rsp) {
-        goto fail;
-    }
+                                (argv && argv[0]) ? argv[0] : path,
+                                at_base, at_entry);
+    if (!rsp) { ret = -ENOMEM; goto fail; }
 
-    uint64_t brk = 0;
-    for (int i = 0; i < eh->e_phnum; i++) {
-        Phdr *p = (Phdr *)((uint8_t *)ph + i * eh->e_phentsize);
-        if (p->p_type == PT_LOAD) {
-            uint64_t end = bias + p->p_vaddr + p->p_memsz;
-            if (end > brk) brk = end;
-        }
-    }
-    brk = (brk + 0xFFFULL) & ~0xFFFULL;
-
-    if (proc_set_meta(h, bias + eh->e_entry, (uint64_t)rsp, brk,
+    if (proc_set_meta(h, start_entry, (uint64_t)rsp, info.brk,
                       (argv && argv[0]) ? argv[0] : path) < 0) {
+        ret = -ENOMEM;
         goto fail;
     }
 
     if (for_exec) {
-        *out = (uint64_t)h;           // kernel commits this handle
+        *out = (uint64_t)h;
     } else {
         long pid = proc_start(h);
-        if (pid < 0) { 
-            ret = (int)pid; 
-            goto fail; 
-        }
+        if (pid < 0) { ret = (int)pid; goto fail; }
         *out = (uint64_t)pid;
     }
+    h = -1;
     ret = 0;
     goto done;
 
 fail:
-    if (h >= 0) {
-        proc_destroy(h);
-    }
+    if (h >= 0) proc_destroy(h);
 done:
+    free(idata);
     free(data);
     return ret;
 }

@@ -10,8 +10,11 @@
 #include <vfs.h>
 #include <errno.h>
 #include <input.h>
+#include <vfse.h>
 
 vfs_node_t* root_node = NULL;
+
+void vfs_remove_child(vfs_node_t* parent, vfs_node_t* child);
 
 extern uint32_t g_root_cluster;
 extern vfs_ops_t fat32_ops;
@@ -40,6 +43,7 @@ int mem_vfs_write(vfs_node_t* node, const void* buf, size_t size, size_t offset)
         if (!new_data && required_size > 0) {
             return -ENOMEM;
         }
+        memset((uint8_t*)new_data + node->size, 0, required_size - node->size);
         node->data = (uintptr_t)new_data;
         node->size = required_size;
     }
@@ -92,7 +96,9 @@ vfs_node_t* vfs_create_node(const char* name, int type) {
 void vfs_add_child(vfs_node_t* parent, vfs_node_t* child) {
     if (!parent || !child || parent->type != VFS_DIRECTORY) return;
     if (child->parent) return;   /* Already attached somewhere */
-    
+    vfs_node_t* old = vfs_find_child(parent, child->name);
+    if (old) vfs_remove_child(parent, old);
+
     child->next = parent->children;
     parent->children = child;
     child->parent = parent;
@@ -123,40 +129,75 @@ vfs_node_t* vfs_find_child(vfs_node_t* parent, const char* name) {
     return NULL;
 }
 
-vfs_node_t* vfs_path_to_node(const char* path) {
+static vfs_node_t* vfs_lookup(const char* path, bool follow) {
     if (!path || path[0] != '/') return NULL;
-    if (path[1] == '\0') return root_node;
+    char buf[4096];
+    strncpy(buf, path, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    int depth = 0;
 
+resolve:
+    if (buf[1] == '\0') return root_node;
     vfs_node_t* curr = root_node;
-    const char* ptr = path + 1;
+    char* ptr = buf + 1;
 
     while (*ptr) {
-        while (*ptr == '/') ptr++; 
+        while (*ptr == '/') ptr++;
         if (*ptr == '\0') break;
 
-        const char* start = ptr;
+        char* start = ptr;
         while (*ptr && *ptr != '/') ptr++;
-        size_t len = ptr - start;
+        size_t len = (size_t)(ptr - start);
 
         char part[128];
         if (len > 127) len = 127;
         memcpy(part, start, len);
         part[len] = '\0';
 
+        if (strcmp(part, ".") == 0) continue;
+        if (strcmp(part, "..") == 0) {
+            curr = curr->parent ? curr->parent : curr;
+            continue;
+        }
+
         if (curr->is_mountpoint && curr->ops && curr->ops->find_node) {
             vfs_node_t* disk_node = curr->ops->find_node(curr, part);
             if (disk_node) {
                 vfs_add_child(curr, disk_node);
                 curr = disk_node;
-                continue; 
+                continue;
             }
         }
 
         vfs_node_t* next = vfs_find_child(curr, part);
         if (!next) return NULL;
+        if (follow && next->type == VFS_SYMLINK && next->link_target && depth < 8) {
+            char next_path[4096];
+            if (next->link_target[0] == '/')
+                snprintf(next_path, sizeof(next_path), "%s%s", next->link_target, ptr);
+            else {
+                size_t plen = (size_t)(start - buf);
+                if (plen >= sizeof(next_path) - 1) return NULL;
+                memcpy(next_path, buf, plen);
+                next_path[plen] = '\0';
+                snprintf(next_path + plen, sizeof(next_path) - plen, "%s%s", next->link_target, ptr);
+            }
+            strncpy(buf, next_path, sizeof(buf) - 1);
+            buf[sizeof(buf) - 1] = '\0';
+            depth++;
+            goto resolve;
+        }
         curr = next;
     }
     return curr;
+}
+
+vfs_node_t* vfs_path_to_node(const char* path) {
+    return vfs_lookup(path, true);
+}
+
+vfs_node_t* vfs_path_to_node_nofollow(const char* path) {
+    return vfs_lookup(path, false);
 }
 
 void vfs_register_file(const char* path, uintptr_t data, size_t size) {
@@ -187,8 +228,14 @@ void vfs_register_file(const char* path, uintptr_t data, size_t size) {
         if (*ptr == '\0') { /* Leaf node */
             vfs_node_t* file = vfs_create_node(part, VFS_FILE);
             if (file) {
-                file->data = data;
-                file->size = size;
+                if (size) {
+                    void* copy = kmalloc(size);
+                    if (copy) {
+                        memcpy(copy, (const void*)data, size);
+                        file->data = (uintptr_t)copy;
+                        file->size = size;
+                    }
+                }
                 vfs_add_child(curr, file);
             }
             break;
@@ -316,5 +363,79 @@ vfs_file_t* dup_file(vfs_file_t* src) {
     if (!new_file) return NULL;
     
     memcpy(new_file, src, sizeof(vfs_file_t));
+    if (src->pipe) src->pipe->ref_count++;
     return new_file;
+}
+
+int vfs_create_node_at(vfs_node_t* parent, const char* name, uint32_t mode) {
+    if (!parent || parent->type != VFS_DIRECTORY || !name || !name[0]) return -EINVAL;
+    if (vfs_find_child(parent, name)) return -EEXIST;
+    if (parent->ops && parent->ops->create) {
+        vfs_node_t* node = parent->ops->create(parent, name, VFS_FILE);
+        if (!node) return -ENOMEM;
+        node->mode = mode & 0777;
+        return 0;
+    }
+    return -EROFS;
+}
+
+int vfs_mkdir_node(vfs_node_t* parent, const char* name, uint32_t mode) {
+    if (!parent || parent->type != VFS_DIRECTORY || !name || !name[0]) return -EINVAL;
+    if (vfs_find_child(parent, name)) return -EEXIST;
+    if (parent->ops && parent->ops->create) {
+        vfs_node_t* node = parent->ops->create(parent, name, VFS_DIRECTORY);
+        if (!node) return -ENOMEM;
+        node->mode = mode & 0777;
+        return 0;
+    }
+    return -EROFS;
+}
+
+int vfs_symlink_node(vfs_node_t* parent, const char* name, const char* target) {
+    if (!parent || parent->type != VFS_DIRECTORY || !name || !name[0] || !target) return -EINVAL;
+    if (vfs_find_child(parent, name)) return -EEXIST;
+    vfs_node_t* node = vfs_create_node(name, VFS_SYMLINK);
+    if (!node) return -ENOMEM;
+    node->link_target = strdup(target);
+    node->mode = 0777;
+    vfs_add_child(parent, node);
+    return 0;
+}
+
+int vfs_unlink_node(vfs_node_t* parent, const char* name, bool dir) {
+    if (!parent || parent->type != VFS_DIRECTORY || !name || !name[0]) return -EINVAL;
+    vfs_node_t* child = vfs_find_child(parent, name);
+    if (!child) return -ENOENT;
+    if (dir) {
+        if (child->type != VFS_DIRECTORY) return -ENOTDIR;
+        if (child->children) return -ENOTEMPTY;
+    } else {
+        if (child->type == VFS_DIRECTORY) return -EISDIR;
+    }
+    if (child->is_mountpoint) return -EBUSY;
+    vfs_remove_child(parent, child);
+    if (child->link_target) kfree(child->link_target);
+    if (child->data && child->ops == &mem_ops) kfree((void*)child->data);
+    kfree(child);
+    return 0;
+}
+
+int vfs_rename_node(vfs_node_t* op, const char* on, vfs_node_t* np, const char* nn) {
+    if (!op || !np || !on || !nn || !on[0] || !nn[0]) return -EINVAL;
+    if (op->type != VFS_DIRECTORY || np->type != VFS_DIRECTORY) return -ENOTDIR;
+    vfs_node_t* node = vfs_find_child(op, on);
+    if (!node) return -ENOENT;
+    vfs_node_t* target = vfs_find_child(np, nn);
+    if (target == node) return 0;
+    if (target) {
+        int r = vfs_unlink_node(np, nn, target->type == VFS_DIRECTORY);
+        if (r < 0) return r;
+    }
+    vfs_remove_child(op, node);
+    node->parent = NULL;
+    node->next = NULL;
+    strncpy(node->name, nn, sizeof(node->name) - 1);
+    node->name[sizeof(node->name) - 1] = '\0';
+    vfs_add_child(np, node);
+    return 0;
 }

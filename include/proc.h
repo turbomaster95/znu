@@ -8,9 +8,21 @@
 #include <vfs.h>
 #include <vfse.h>
 
+#define SIGHUP   1
 #define SIGINT   2
 #define SIGKILL  9
+#define SIGSTOP 19
 #define SIGTERM 15
+#define SIGCHLD 17
+#define SIGCONT 18
+#define SIGURG  23
+#define SIGWINCH 28
+#define NSIG    64
+#define SA_RESTORER 0x04000000ULL
+#define SA_ONSTACK  0x08000000ULL
+#define SIG_BLOCK   1
+#define SIG_UNBLOCK 2
+#define SIG_SETMASK 0
 
 typedef void (*sig_handler_t)(int);
 
@@ -81,11 +93,19 @@ typedef struct process {
     uint64_t pending_signals;
     uint64_t blocked_signals;
     uintptr_t signal_handlers[64];
+    uintptr_t signal_restorer[64];
+    uint64_t signal_flags[64];
+
+    uint64_t sigaltstack_sp;
+    uint64_t sigaltstack_size;
+    int sigaltstack_flags;
 
     registers_t saved_user_context;
     bool inside_signal_handler;
 
     char name[32];
+    char cwd[1024];
+    uint32_t umask;
 
     uint64_t exec_flags;     // JO_F_* for .jo images (JO_F_SERVER = may register system ports, e.g. "elfd"), 0 for ELF
     struct zipc_proc *ipc;   // IPC handle table + restart state
@@ -104,7 +124,7 @@ int add_process(process_t* proc);
 
 int proc_api_reparent(uint64_t pid, uint64_t parent_pid);
 
-int do_wait(int pid, int* status, bool* should_block);
+int do_wait(int pid, int* status, int options, bool* should_block);
 registers_t* do_exit(int code);
 registers_t* do_exit_fault(int signo);
 process_t* clone_process(process_t* src, registers_t* regs);

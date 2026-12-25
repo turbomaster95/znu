@@ -56,3 +56,32 @@ int takeout(void *udst, const void *ksrc, size_t len) {
                 return -EFAULT;
         return 0;
 }
+
+int user_range_ok(const void *uaddr, size_t len) {
+        return uaccess_range_valid((uintptr_t)uaddr, len);
+}
+
+int takein_str(char *kdst, const char *usrc, size_t max_len) {
+        if (!kdst || !usrc || max_len == 0)
+                return -EFAULT;
+        for (size_t i = 0; i < max_len; i++) {
+                char c;
+                int r = takein(&c, usrc + i, 1);
+                if (r < 0) return r;
+                kdst[i] = c;
+                if (c == '\0') return 0;
+        }
+        kdst[max_len - 1] = '\0';
+        return -ENAMETOOLONG;
+}
+
+int takeout_str(char *udst, const char *ksrc, size_t max_len) {
+        if (!udst || !ksrc || max_len == 0)
+                return -EFAULT;
+        for (size_t i = 0; i < max_len; i++) {
+                int r = takeout(udst + i, ksrc + i, 1);
+                if (r < 0) return r;
+                if (ksrc[i] == '\0') return 0;
+        }
+        return -ENAMETOOLONG;
+}

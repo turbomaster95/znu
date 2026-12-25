@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <syscall.h>
 #include <termios.h>
@@ -11,194 +12,190 @@
 #define ZL_FREE free
 #define ZL_WRITE write
 #define ZL_READ read
-
 #include <zline.h>
+#include "csexp.h"
 
 static zline_t *zl;
 
 void shell_completion(const char *buf, zl_completions_t *lc) {
     static const char *commands[] = {
-        "help",
-        "ls",
-        "cat",
-        "reboot",
-        "shutdown",
-        "touch",
-        "clear",
-        "mem",
-        "echo",
-        "exit",
-	"mount",
-	"rand",
-        NULL
+        "help","ls","cat","reboot","shutdown","touch","clear","mem","echo","exit","mount","rand",NULL
     };
-
     for (int i = 0; commands[i]; i++) {
-        if (zl_startswith(commands[i], buf)) {
-            zl_add_completion(lc, commands[i]);
-        }
+        if (zl_startswith(commands[i], buf)) zl_add_completion(lc, commands[i]);
     }
 }
 
 void spawn_and_wait(const char *path, char **argv) {
     int pid = sys_spawn(path, argv, NULL);
-
-    if (pid >= 0) {
-        int status = 0;
-        sys_wait(pid, &status);
-    } else {
-        printf("?: %s\n", path);
-    }
+    if (pid >= 0) { int status = 0; sys_wait(pid, &status); }
+    else printf("?: %s\n", path);
 }
 
 static const char b64_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 int generate_random_b64_string(char *out_str, size_t out_length) {
     if (!out_str || out_length == 0) return -1;
-
     size_t raw_bytes_needed = ((out_length + 3) / 4) * 3;
-    
     uint8_t raw_buf[256];
-    if (raw_bytes_needed > sizeof(raw_buf)) {
-        raw_bytes_needed = sizeof(raw_buf); 
-    }
-
+    if (raw_bytes_needed > sizeof(raw_buf)) raw_bytes_needed = sizeof(raw_buf);
     ssize_t ret = getrandom(raw_buf, raw_bytes_needed, 0);
-    if (ret < 0) {
-        return -1; 
-    }
-
-    size_t str_idx = 0;
-    size_t byte_idx = 0;
-
+    if (ret < 0) return -1;
+    size_t str_idx = 0, byte_idx = 0;
     while (str_idx < out_length) {
         uint32_t b0 = (byte_idx < (size_t)ret) ? raw_buf[byte_idx++] : 0;
         uint32_t b1 = (byte_idx < (size_t)ret) ? raw_buf[byte_idx++] : 0;
         uint32_t b2 = (byte_idx < (size_t)ret) ? raw_buf[byte_idx++] : 0;
-
         uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
-
         if (str_idx < out_length) out_str[str_idx++] = b64_table[(triple >> 18) & 0x3F];
         if (str_idx < out_length) out_str[str_idx++] = b64_table[(triple >> 12) & 0x3F];
         if (str_idx < out_length) out_str[str_idx++] = b64_table[(triple >> 6) & 0x3F];
         if (str_idx < out_length) out_str[str_idx++] = b64_table[triple & 0x3F];
     }
-
     out_str[out_length] = '\0';
-
-    for (size_t i = 0; i < sizeof(raw_buf); i++) {
-        raw_buf[i] = 0;
-    }
-
+    for (size_t i = 0; i < sizeof(raw_buf); i++) raw_buf[i] = 0;
     return 0;
 }
 
 static int split_args(char *line, char **argv, int max_args);
 
-#include <stdlib.h>
-#include <string.h>
-
 void try_spawn_program(const char *line) {
     char *line_copy = strdup(line);
     if (!line_copy) return;
-
     char **args = malloc(sizeof(char*) * 16);
-    if (!args) {
-        free(line_copy);
-        return;
-    }
-
+    if (!args) { free(line_copy); return; }
     int argc = split_args(line_copy, args, 16);
-    if (argc == 0) {
-        free(line_copy);
-        free(args);
-        return;
-    }
-
+    if (argc == 0) { free(line_copy); free(args); return; }
     int pid = -1;
     const char *prefixes[] = {"", "/bin/", "/sbin/"};
-    char *orig_arg0 = args[0];   /* save original; args[0] gets overwritten per prefix */
-
+    char *orig_arg0 = args[0];
     for (int i = 0; i < 3; i++) {
         char path[256];
         snprintf(path, sizeof(path), "%s%s", prefixes[i], orig_arg0);
-
         char *path_copy = strdup(path);
         args[0] = path_copy;
-
         pid = sys_spawn(args[0], args, NULL);
-
-        if (pid >= 0) {
-            sys_wait(pid, NULL);
-            free(path_copy);
-            break;
-        }
+        if (pid >= 0) { sys_wait(pid, NULL); free(path_copy); break; }
         free(path_copy);
-        args[0] = orig_arg0;     /* restore so next prefix builds from the original */
+        args[0] = orig_arg0;
     }
-
     free(line_copy);
     free(args);
 }
 
 
-void run_config(void) {
-    int fd = sys_open("/etc/zinit.conf", 0);
+static int atom_streq(const csexp_node *n, const char *s) {
+    return n && n->type == CSEXP_ATOM && csexp_atom_eq(n, s);
+}
 
-    if (fd < 0)
-        return;
+static void atom_to_cstr(const csexp_node *n, char *out, size_t cap) {
+    size_t len = 0;
+    if (!n || n->type != CSEXP_ATOM || cap == 0) { if (cap) out[0]=0; return; }
+    len = n->length < cap - 1 ? n->length : cap - 1;
+    if (len && n->data) memcpy(out, n->data, len);
+    out[len] = '\0';
+}
 
-    char buf[1024];
+static const csexp_node *list_get(const csexp_node *list, const char *key) {
+    if (!list || list->type != CSEXP_LIST) return NULL;
+    for (csexp_node *c = list->first_child; c; c = c->next) {
+        if (c->type == CSEXP_LIST && c->first_child && atom_streq(c->first_child, key))
+            return c;
+    }
+    return NULL;
+}
 
+static void get_field_str(const csexp_node *list, const char *key, char *out, size_t cap, const char *def) {
+    const csexp_node *e = list_get(list, key);
+    if (e && e->first_child && e->first_child->next && e->first_child->next->type == CSEXP_ATOM) {
+        atom_to_cstr(e->first_child->next, out, cap);
+    } else {
+        strncpy(out, def, cap-1); out[cap-1]=0;
+    }
+}
+
+static int get_field_bool(const csexp_node *list, const char *key, int def) {
+    const csexp_node *e = list_get(list, key);
+    if (!e || !e->first_child || !e->first_child->next) return def;
+    const csexp_node *v = e->first_child->next;
+    int b = def;
+    if (csexp_as_bool(v, &b)) return b;
+    if (atom_streq(v, "true") || atom_streq(v, "yes") || atom_streq(v, "1")) return 1;
+    if (atom_streq(v, "false") || atom_streq(v, "no") || atom_streq(v, "0")) return 0;
+    return def;
+}
+
+static void spawn_service(const char *exec, const char *arg1) {
+    char *argv[4];
+    argv[0] = (char*)exec;
+    int argc = 1;
+    if (arg1 && arg1[0]) argv[argc++] = (char*)arg1;
+    argv[argc] = NULL;
+    int pid = sys_spawn(exec, argv, NULL);
+    int status = 0;
+    if (pid >= 0) {
+        int waited = sys_wait(pid, &status);
+        printf("[zinit] %s (pid %d) exited %d\n", exec, waited, status);
+    } else {
+        printf("[zinit] failed to spawn %s: %s\n", exec, strerror(-pid));
+    }
+}
+
+static void run_config(void) {
+    int fd = sys_open("/etc/zinit.ccb", 0);
+    if (fd < 0) fd = sys_open("/etc/zinit.conf", 0);
+    if (fd < 0) return;
+
+    static uint8_t buf[4096];
     int n = sys_read(fd, buf, sizeof(buf) - 1);
+    sys_close(fd);
+    if (n <= 0) return;
 
-    if (n > 0) {
+    if (buf[0] != '(') {
         buf[n] = '\0';
-
-        char *line = buf;
-
+        char *line = (char*)buf;
         while (*line) {
-
-            char *end = line;
-
-            while (*end && *end != '\n')
-                end++;
-
-            bool has_next = (*end == '\n');
-
-            *end = '\0';
-
-            if (*line != '#' && *line != '\0') {
-
-                printf("zInit: Spawning %s -i ...\n", line);
-
-                char *argv[] = {
-                    line,
-		    "-i",
-                    NULL
-                };
-
+            char *end = line; while (*end && *end != '\n') end++;
+            bool has_next = (*end == '\n'); *end = '\0';
+            if (*line && *line != '#') {
+                printf("zinit: spawn %s\n", line);
+                char *argv[] = { line, "-i", NULL };
                 int pid = sys_spawn(line, argv, NULL);
-
-                int status = 0;
-
-                int waited_pid = sys_wait(pid, &status);
-
-                printf(
-                    "[zInit] Process %d exited with status %d\n",
-                    waited_pid,
-                    status
-                );
+                int status = 0; int waited = sys_wait(pid, &status);
+                printf("[zinit] %d exited %d\n", waited, status);
             }
-
-            if (!has_next)
-                break;
-
+            if (!has_next) break;
             line = end + 1;
         }
+        return;
     }
 
-    sys_close(fd);
+    static csexp_node nodes[256];
+    static csexp_node *stack[64];
+    csexp_result r;
+    if (csexp_parse(buf, (size_t)n, nodes, 256, stack, 64, &r) != CSEXP_OK || !r.root) {
+        printf("zinit: bad config (%s at %u)\n", csexp_error_string(r.error), (unsigned)r.error_offset);
+        return;
+    }
+
+    csexp_node *root = r.root;
+    csexp_node *iter = root;
+    if (root->type == CSEXP_LIST && root->first_child && atom_streq(root->first_child, "zinit")) {
+        iter = root->first_child->next;
+        for (csexp_node *s = iter; s; s = s->next) {
+            if (s->type != CSEXP_LIST || !s->first_child) continue;
+            if (!atom_streq(s->first_child, "service")) continue;
+            char name[64], execp[128], args[64];
+            get_field_str(s, "name", name, sizeof(name), "?");
+            get_field_str(s, "exec", execp, sizeof(execp), "");
+            get_field_str(s, "args", args, sizeof(args), "");
+            int critical = get_field_bool(s, "critical", 0);
+            if (!execp[0]) { printf("zinit: service %s missing exec\n", name); continue; }
+            printf("zinit: start %s (%s)%s\n", name, execp, critical ? " [critical]" : "");
+            spawn_service(execp, args[0] ? args : NULL);
+        }
+    } else {
+        printf("zinit: unknown config root\n");
+    }
 }
 
 void cmd_ls(const char *line) {
@@ -225,32 +222,24 @@ void cmd_ls(const char *line) {
         return;
     }
 
-    znu_dirent_t dents[128];
+    uint8_t dents[4096];
 
     int bytes_read =
         sys_getdents(fd, dents, sizeof(dents));
 
     if (bytes_read > 0) {
+        for (int off = 0; off < bytes_read; ) {
+            struct linux_dirent64* d = (struct linux_dirent64*)(dents + off);
+            if (d->d_reclen < 19 || off + d->d_reclen > bytes_read) break;
 
-        int count =
-            bytes_read / sizeof(znu_dirent_t);
-
-        for (int i = 0; i < count; i++) {
-
-            if (dents[i].type == 2) {
-                printf(
-                    "\033[1;34m%s\033[0m (dir)\n",
-                    dents[i].name
-                );
-            } else if (dents[i].type == 4) {
-     	        printf("\033[1;36m%s\033[0m (symlink)\n", dents[i].name);
+            if (d->d_type == DT_DIR) {
+                printf("\033[1;34m%s\033[0m (dir)\n", d->d_name);
+            } else if (d->d_type == DT_LNK) {
+                printf("\033[1;36m%s\033[0m (symlink)\n", d->d_name);
             } else {
-                printf(
-                    "\033[1;32m%s\033[0m [%d bytes]\n",
-                    dents[i].name,
-                    dents[i].size
-                );
+                printf("\033[1;32m%s\033[0m\n", d->d_name);
             }
+            off += d->d_reclen;
         }
     }
 

@@ -216,6 +216,15 @@ __attribute__((used))
 static void dump_stack(const uint64_t *sp) {
     uint64_t rsp_val = (uint64_t)(uintptr_t)sp;
     uint64_t hi_addr = rsp_val;
+    uint64_t argc0 = sp[0];
+    const char *const *argv0 = (const char *const *)(sp + 1);
+    if (argc0 > 1 && argv0[1]) {
+        const char *a = argv0[1];
+        if ((a[0]=='-'&&a[1]=='h'&&a[2]==0) || (a[0]=='-'&&a[1]=='-'&&a[2]=='h'&&a[3]=='e'&&a[4]=='l'&&a[5]=='p'&&a[6]==0)) {
+            put_str("Usage: stackdump\nDump initial process stack (debug)\n\nOptions:\n  -h, --help                Show this help and exit\n");
+            return;
+        }
+    }
 
     put_str("\nInitial RSP: ");
     put_hex64_ln(rsp_val);

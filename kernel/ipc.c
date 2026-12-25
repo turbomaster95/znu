@@ -21,6 +21,7 @@
 #include <sync.h>
 #include <prelude.h>
 #include <ipc.h>
+#include <znu/uaccess.h>
 
 extern uintptr_t vmm_virt_to_phys(uint64_t *pml4, uintptr_t virt);
 
@@ -74,7 +75,7 @@ extern uint64_t get_timer_ticks(void);
 
 /* ---- wakeups ---------------------------------------------------------- */
 
-static void wake_chan(void *ch)
+void wake_chan(void *ch)
 {
     for (int i = 0; i < MAX_PROCESSES; i++) {
         process_t *p = processes[i];
@@ -192,27 +193,18 @@ static zipc_proc_t *proc_ipc(process_t *cur, bool create)
 
 static bool user_ok(process_t *cur, uint64_t addr, uint64_t len)
 {
-    if (len == 0) return true;
-    if (addr >= 0x0000800000000000ULL || addr + len < addr || addr + len > 0x0000800000000000ULL) return false;
-    for (uint64_t a = addr & ~0xFFFULL; a < addr + len; a += 0x1000)
-        if (!vmm_virt_to_phys(cur->pml4, a)) return false;
-    return true;
+    (void)cur;
+    return user_range_ok((const void *)addr, len);
 }
-static void from_user(void *dst, uint64_t src, size_t n) { stac(); memcpy(dst, (const void *)src, n); clac(); }
-static void to_user(uint64_t dst, const void *src, size_t n) { stac(); memcpy((void *)dst, src, n); clac(); }
+static void from_user(void *dst, uint64_t src, size_t n) { takein(dst, (const void *)src, n); }
+static void to_user(uint64_t dst, const void *src, size_t n) { takeout((void *)dst, src, n); }
 
 static long copy_name(process_t *cur, uint64_t uname, char out[ZIPC_NAME_MAX])
 {
-    if (!user_ok(cur, uname, 1)) return -EFAULT;
-    stac();
-    int i = 0;
-    for (; i < ZIPC_NAME_MAX; i++) {
-        if (((uint64_t)(uname + i) & 0xFFF) == 0 && i && !user_ok(cur, uname + i, 1)) { clac(); return -EFAULT; }
-        out[i] = ((const char *)uname)[i];
-        if (!out[i]) break;
-    }
-    clac();
-    if (i == ZIPC_NAME_MAX || i == 0) return -ENAMETOOLONG;
+    (void)cur;
+    int r = takein_str(out, (const char *)uname, ZIPC_NAME_MAX);
+    if (r < 0) return r;
+    if (out[0] == '\0') return -ENAMETOOLONG;
     return 0;
 }
 

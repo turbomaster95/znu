@@ -486,6 +486,9 @@ quiet_cmd_strip = STRIP   $@ -> $(STARGET)
 quiet_cmd_build_limine = LIMINE  scripts/limine
       cmd_build_limine = $(srctree)/scripts/mklimine.sh $(srctree) $(MFORMAT) $(MCOPY) # > /dev/null 2>&1
 
+quiet_cmd_zinit = ZCFC    zinit config -> sysroot/etc/zinit.ccb
+      cmd_zinit = mkdir -p $(srctree)/configs/sysroot/etc && if [ ! -x $(srctree)/scripts/basic/zcfc/zcfc ]; then cc -std=c17 -I$(srctree)/include -I$(srctree)/scripts/basic/zcfc/vendor/tomlc17/src -o $(srctree)/scripts/basic/zcfc/zcfc $(srctree)/scripts/basic/zcfc/main.c $(srctree)/lib/csexp.c $(srctree)/scripts/basic/zcfc/vendor/tomlc17/src/tomlc17.c -lm; fi && if [ -f $(srctree)/configs/zinit.rtm ]; then $(srctree)/scripts/basic/zcfc/zcfc build $(srctree)/configs/zinit.rtm -o $(srctree)/configs/sysroot/etc/zinit.ccb; elif [ -f $(srctree)/configs/zinit.toml ]; then $(srctree)/scripts/basic/zcfc/zcfc build $(srctree)/configs/zinit.toml -o $(srctree)/configs/sysroot/etc/zinit.ccb; fi
+
 quiet_cmd_cpio_lz4 = MKCPIO  initramfs.cpio (lz4)
       cmd_cpio_lz4 = (cd $(srctree)/configs/sysroot && find . -mindepth 1 -not -path '*/.*' | $(CPIO) --quiet -o -H newc | $(LZ4) -12) > $(srctree)/configs/iso_root/boot/initramfs.cpio
 
@@ -524,6 +527,7 @@ $(TARGET): $(TARGET).a FORCE
 	$(call if_changed,strip)
 ifeq ($(CONFIG_GENERATE_ISO),y)
 	$(call if_changed,build_limine)
+	$(call if_changed,zinit)
 	$(call if_changed,cpio_lz4)
 	$(call if_changed,mkiso)
 endif

@@ -26,4 +26,7 @@ long zipc_loader_call(registers_t *regs, const char *name, uint64_t label,
                       uint64_t w0, uint64_t w1,
                       const uint8_t *data, uint32_t data_len);
 long zipc_loader_result(uint64_t *word, uint8_t *buf, uint32_t cap, uint32_t *len);
+
+/* Wake tasks parked on a kernel wait channel (used by blocking device reads). */
+void wake_chan(void *ch);
 #endif

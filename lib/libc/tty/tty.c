@@ -13,6 +13,13 @@ struct flanterm_context *ft_ctx = NULL;
 
 extern volatile struct limine_framebuffer_request framebuffer_request;
 
+static bool terminal_enabled = true;
+
+void terminal_set_enabled(bool enabled) {
+    terminal_enabled = enabled;
+    if (enabled) terminal_initialize();
+}
+
 static uint32_t cursor_x = 0;
 static uint32_t cursor_y = 0;
 static uint32_t color_fg = 0xFFFFFF; // White
@@ -105,7 +112,11 @@ void terminal_initialize(void) {
 }
 
 void terminal_putchar(char c) {
-    if (!ft_ctx) return;
+    if (!ft_ctx || !terminal_enabled) return;
+    if (c == '\n') {
+        char r = '\r';
+        flanterm_write(ft_ctx, &r, 1);
+    }
     flanterm_write(ft_ctx, &c, 1);
 }
 

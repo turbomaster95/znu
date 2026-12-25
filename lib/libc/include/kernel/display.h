@@ -18,6 +18,7 @@ extern uint32_t term_y;
 extern uint32_t *term_buffer;
 
 void terminal_initialize(void);
+void terminal_set_enabled(bool enabled);
 void terminal_putchar(char c);
 void terminal_write(const char* data, size_t size);
 void terminal_writestring(const char* data);

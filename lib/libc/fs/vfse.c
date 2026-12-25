@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <page.h>
 #include <sync.h>
+#include <znu/uaccess.h>
+#include <syscall.h>
 
 /* vfs extended (VFSe) to make linux programs think they are on linux */
 
@@ -32,9 +34,7 @@ static void vfse_free_file(vfse_file_t* f) {
         semaphore_signal(&p->data_sem);
         semaphore_signal(&p->space_sem);
 
-        // Free the ring only when BOTH ends are gone.
-        // The second close will see the other flag already set.
-        if (p->read_closed && p->write_closed) {
+        if (--p->ref_count <= 0) {
             if (p->buffer) kfree(p->buffer);
             kfree(p);
         }
@@ -387,27 +387,29 @@ int vfse_getdents(int fd, void* buf, size_t count) {
         idx++;
     }
 
-    while (child && (total + sizeof(struct vfse_dirent)) <= count) {
-        struct vfse_dirent dent;
-        memset(&dent, 0, sizeof(dent));
+    while (child) {
+        size_t namelen = strlen(child->name);
+        if (namelen >= 480) namelen = 479;
+        unsigned short reclen = (unsigned short)((19 + namelen + 1 + 7) & ~7);
+        if (total + reclen > count) break;
 
-        dent.d_ino = (uint32_t)(uintptr_t)child;
-        dent.d_off = idx + 1;
-        dent.d_reclen = sizeof(struct vfse_dirent);
+        uint8_t rec[512] = {0};
+        struct vfse_dirent* dent = (struct vfse_dirent*)rec;
+        dent->d_ino = (uint64_t)(uintptr_t)child;
+        dent->d_off = idx + 1;
+        dent->d_reclen = reclen;
 
         switch (child->type) {
-            case VFS_DIRECTORY: dent.d_type = 4; break;
-            case VFS_FILE:        dent.d_type = 8; break;
-            case VFS_DEVICE:      dent.d_type = 2; break;
-            case VFS_SYMLINK:     dent.d_type = 10; break;
-            default:              dent.d_type = 0; break;
+            case VFS_DIRECTORY: dent->d_type = DT_DIR; break;
+            case VFS_FILE:      dent->d_type = DT_REG; break;
+            case VFS_DEVICE:    dent->d_type = DT_CHR; break;
+            case VFS_SYMLINK:   dent->d_type = DT_LNK; break;
+            default:            dent->d_type = DT_UNKNOWN; break;
         }
+        memcpy(dent->d_name, child->name, namelen);
 
-        strncpy(dent.d_name, child->name, sizeof(dent.d_name) - 1);
-        dent.d_name[sizeof(dent.d_name) - 1] = '\0';
-
-        memcpy(ptr + total, &dent, sizeof(dent));
-        total += sizeof(dent);
+        if (takeout(ptr + total, rec, reclen) < 0) return -1;
+        total += reclen;
 
         child = child->next;
         idx++;
@@ -417,74 +419,71 @@ int vfse_getdents(int fd, void* buf, size_t count) {
     return total;
 }
 
+static vfs_node_t* vfse_parent_of(const char* abspath, char* name, size_t name_cap) {
+    char parent_path[4096];
+    char* last_slash = strrchr(abspath, '/');
+    if (!last_slash) return NULL;
+
+    size_t parent_len = last_slash - abspath;
+    if (parent_len == 0) parent_len = 1;
+    if (parent_len >= sizeof(parent_path)) return NULL;
+
+    memcpy(parent_path, abspath, parent_len);
+    parent_path[parent_len] = '\0';
+
+    strncpy(name, last_slash + 1, name_cap - 1);
+    name[name_cap - 1] = '\0';
+    return vfs_path_to_node(parent_path);
+}
+
 int vfse_mkdir(const char* path, uint32_t mode) {
-    (void)mode;
     char abspath[4096];
     if (!vfse_resolve_path(path, abspath, sizeof(abspath))) return -1;
-    if (vfs_path_to_node(abspath)) return -1;
-    return -1;
+    char name[128];
+    vfs_node_t* parent = vfse_parent_of(abspath, name, sizeof(name));
+    if (!parent) return -1;
+    return vfs_mkdir_node(parent, name, mode ? mode : 0755);
 }
 
 int vfse_rmdir(const char* path) {
     char abspath[4096];
     if (!vfse_resolve_path(path, abspath, sizeof(abspath))) return -1;
-
-    vfs_node_t* node = vfs_path_to_node(abspath);
-    if (!node) return -1;
-    if (node->type != VFS_DIRECTORY) return -1;
-    if (node->children) return -1;
-    return -1;
+    char name[128];
+    vfs_node_t* parent = vfse_parent_of(abspath, name, sizeof(name));
+    if (!parent) return -1;
+    return vfs_unlink_node(parent, name, true);
 }
 
 int vfse_unlink(const char* path) {
     char abspath[4096];
     if (!vfse_resolve_path(path, abspath, sizeof(abspath))) return -1;
-
-    vfs_node_t* node = vfs_path_to_node(abspath);
-    if (!node) return -1;
-    if (node->type == VFS_DIRECTORY) return -1;
-    return -1;
+    char name[128];
+    vfs_node_t* parent = vfse_parent_of(abspath, name, sizeof(name));
+    if (!parent) return -1;
+    return vfs_unlink_node(parent, name, false);
 }
 
 int vfse_symlink(const char* target, const char* linkpath) {
     if (!target || !linkpath) return -1;
-
     char abspath[4096];
     if (!vfse_resolve_path(linkpath, abspath, sizeof(abspath))) return -1;
-
-    char parent_path[4096];
-    char* last_slash = strrchr(abspath, '/');
-    if (!last_slash) return -1;
-    
-    size_t parent_len = last_slash - abspath;
-    if (parent_len == 0) parent_len = 1;
-    
-    strncpy(parent_path, abspath, parent_len);
-    parent_path[parent_len] = '\0';
-    
-    vfs_node_t* parent = vfs_path_to_node(parent_path);
-    if (!parent || parent->type != VFS_DIRECTORY) return -1;
-
-    vfs_node_t* node = vfs_create_node(last_slash + 1, VFS_SYMLINK);
-    if (!node) return -1;
-
-    vfs_add_child(parent, node);
-
-    node->type = VFS_SYMLINK;
-    node->link_target = strdup(target); 
-
-    return 0;
+    char name[128];
+    vfs_node_t* parent = vfse_parent_of(abspath, name, sizeof(name));
+    if (!parent) return -1;
+    return vfs_symlink_node(parent, name, target);
 }
 
 ssize_t vfse_readlink(const char* path, char* buf, size_t bufsize) {
     if (!path || !buf || !bufsize) return -1;
     char abspath[4096];
     if (!vfse_resolve_path(path, abspath, sizeof(abspath))) return -1;
-
-    vfs_node_t* node = vfs_path_to_node(abspath);
-    if (!node) return -1;
-    if (node->type != VFS_SYMLINK) return -1;
-    return -1;
+    vfs_node_t* node = vfs_path_to_node_nofollow(abspath);
+    if (!node || node->type != VFS_SYMLINK || !node->link_target) return -1;
+    size_t len = strlen(node->link_target);
+    if (len >= bufsize) len = bufsize - 1;
+    memcpy(buf, node->link_target, len);
+    buf[len] = '\0';
+    return (ssize_t)len;
 }
 
 int vfse_chdir(const char* path) {
@@ -506,12 +505,10 @@ int vfse_chdir(const char* path) {
 char* vfse_getcwd(char* buf, size_t size) {
     if (!buf || size == 0) return NULL;
     if (!vfse_current) {
-        buf[0] = '\0';
+        takeout(buf, "", 1);
         return buf;
     }
-    strncpy(buf, vfse_current->cwd, size - 1);
-    buf[size - 1] = '\0';
-    return buf;
+    return takeout_str(buf, vfse_current->cwd, size) < 0 ? NULL : buf;
 }
 
 int vfse_access(const char* path, int mode) {
@@ -540,6 +537,7 @@ int vfse_pipe(int pipefd[2]) {
     p->write_pos = 0;
     p->read_closed = false;
     p->write_closed = false;
+    p->ref_count = 2;
 
     semaphore_init(&p->data_sem, 0);  // no data yet
     semaphore_init(&p->space_sem, 1); // space available (non-empty ring)

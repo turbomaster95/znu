@@ -22,7 +22,6 @@
 #define HW_PHYSMEM      5
 #define HW_USERMEM      23
 
-// mib call
 static inline long sysctl(const int *name, unsigned namelen,
                           void *oldp, size_t *oldlenp,
                           const void *newp, size_t newlen)
@@ -54,4 +53,4 @@ static inline long sysctlbyname(const char *name,
     return ret;
 }
 
-#endif  // _SYSCTL_H
+#endif

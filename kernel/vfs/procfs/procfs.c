@@ -1,4 +1,3 @@
-// static proc, no gen
 #include <vfs.h>
 #include <string.h>
 #include <stdint.h>

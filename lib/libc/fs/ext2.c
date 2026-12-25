@@ -33,11 +33,16 @@ typedef struct vfs_ops {
     vfs_node_t* (*find_node)(vfs_node_t* parent, const char* name);
 } vfs_ops_t;
 
+#define DT_DIR 4
+#define DT_REG 8
+
 typedef struct {
-    char name[128];
-    int type;
-    size_t size;
-} znu_dirent_t;
+    uint64_t       d_ino;
+    int64_t        d_off;
+    unsigned short d_reclen;
+    unsigned char  d_type;
+    char           d_name[];
+} linux_dirent64_t;
 
 extern vfs_node_t* vfs_create_node(const char* name, int type);
 
@@ -607,12 +612,12 @@ static int ext2_vfs_write(vfs_node_t* node, const void* buf, size_t size, size_t
 }
 
 struct znu_readdir_ctx {
-    znu_dirent_t* buffer;
+    uint8_t* buffer;
     size_t count;
     uint32_t start_index;
     uint32_t current_index;
     uint32_t found_count;
-    size_t max_count;
+    size_t bytes;
     int error;
 };
 
@@ -639,7 +644,7 @@ static int znu_ext2_dir_iterate_callback(struct ext2_dir_entry* dirent,
         return DIRENT_ABORT;
     }
 
-    if (ctx->found_count >= ctx->max_count) {
+    if (ctx->bytes >= ctx->count) {
         return DIRENT_ABORT;
     }
 
@@ -671,15 +676,25 @@ static int znu_ext2_dir_iterate_callback(struct ext2_dir_entry* dirent,
         vfs_type = znu_ext2_mode_to_vfs_type(inode.i_mode);
     }
 
-    memset(&ctx->buffer[ctx->found_count], 0, sizeof(znu_dirent_t));
-    memcpy(ctx->buffer[ctx->found_count].name, name_buf, name_len);
-    ctx->buffer[ctx->found_count].type = vfs_type;
-    ctx->buffer[ctx->found_count].size = (size_t)inode.i_size;
+    unsigned short reclen = (unsigned short)((19 + name_len + 1 + 7) & ~7);
+    if (ctx->bytes + reclen > ctx->count) {
+        return DIRENT_ABORT;
+    }
 
+    uint8_t rec[256] = {0};
+    linux_dirent64_t* dent = (linux_dirent64_t*)rec;
+    dent->d_ino = ino;
+    dent->d_off = ctx->found_count + 1;
+    dent->d_reclen = reclen;
+    dent->d_type = (vfs_type == VFS_DIRECTORY) ? DT_DIR : DT_REG;
+    memcpy(dent->d_name, name_buf, name_len);
+
+    memcpy(ctx->buffer + ctx->bytes, rec, reclen);
+    ctx->bytes += reclen;
     ctx->found_count++;
     ctx->current_index++;
 
-    if (ctx->found_count >= ctx->max_count) {
+    if (ctx->bytes >= ctx->count) {
         return DIRENT_ABORT;
     }
 
@@ -717,15 +732,9 @@ static int ext2_vfs_readdir(vfs_node_t* node,
     }
 
     memset(&ctx, 0, sizeof(ctx));
-    ctx.buffer = (znu_dirent_t*)buf;
+    ctx.buffer = (uint8_t*)buf;
     ctx.count = count;
     ctx.start_index = start_index;
-    ctx.current_index = 0;
-    ctx.found_count = 0;
-    ctx.max_count = count / sizeof(znu_dirent_t);
-    if (ctx.max_count == 0) {
-        ctx.max_count = 1;
-    }
     ctx.error = 0;
 
     retval = ext2fs_dir_iterate(znu_ext2_fs, ino, 0, NULL,
@@ -739,7 +748,7 @@ static int ext2_vfs_readdir(vfs_node_t* node,
     p_trace("ext2", "readdir: inode %u, start_index %u, returned %u entries",
             (unsigned int)ino, start_index, ctx.found_count);
 
-    return (int)ctx.found_count;
+    return (int)ctx.bytes;
 }
 
 static vfs_node_t* ext2_vfs_find(vfs_node_t* parent, const char* name)

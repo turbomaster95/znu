@@ -12,7 +12,7 @@
 #define KERN_VERSION    4
 #define KERN_MAXPROC    8
 #define KERN_HOSTNAME   10
-#define KERN_NPROCS     100      // live procs
+#define KERN_NPROCS     100
 
 #define VM_TOTALRAM     1
 #define VM_FREERAM      2
@@ -33,4 +33,4 @@ long sys_sysctl_byname(const char *name,
                        void *oldp, size_t *oldlenp,
                        const void *newp, size_t newlen);
 
-#endif  // _SYSCTL_H
+#endif

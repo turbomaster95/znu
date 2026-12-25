@@ -68,7 +68,7 @@ static inline int csexp_as_i16(const csexp_node *node, int16_t *value) { uint64_
 static inline int csexp_as_u32(const csexp_node *node, uint32_t *value) { uint64_t v; if (value == NULL || !csexp_read_le(node, "u32", 4, &v)) return 0; *value = (uint32_t)v; return 1; }
 static inline int csexp_as_i32(const csexp_node *node, int32_t *value) { uint64_t v; if (value == NULL || !csexp_read_le(node, "i32", 4, &v)) return 0; *value = (int32_t)(uint32_t)v; return 1; }
 static inline int csexp_as_u64(const csexp_node *node, uint64_t *value) { return csexp_read_le(node, "u64", 8, value); }
-static inline int csexp_as_i64(const csexp_node *node, int64_t *value) { uint64_t v; if (value == NULL || !csexp_read_le(node, "i64", 8, &v)) return 0; *value = (v <= INT64_MAX) ? (int64_t)v : -1 - (int64_t)(UINT64_MAX - v); return 1; }
+static inline int csexp_as_i64(const csexp_node *node, int64_t *value) { uint64_t v; if (value == NULL || !csexp_read_le(node, "i64", 8, &v)) return 0; *value = (int64_t)v; return 1; }
 static inline int csexp_as_bool(const csexp_node *node, int *value) { if (node == NULL || value == NULL || node->type != CSEXP_ATOM || node->length != 1 || node->data == NULL || !csexp_hint_eq(node, "bool") || node->data[0] > 1) return 0; *value = node->data[0] != 0; return 1; }
 
 static inline int csexp_as_f32(const csexp_node *node, float *value) { union { uint32_t u; float f; } bits; if (value == NULL || sizeof(float) != 4 || !csexp_hint_eq(node, "f32") || !csexp_as_u32(node, &bits.u)) return 0; *value = bits.f; return 1; }

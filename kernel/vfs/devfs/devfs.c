@@ -3,10 +3,12 @@
 #include <stdlib.h>
 #include <prelude.h>
 #include <devfs.h>
+#include <page.h>
+#include <kernel/display.h>
+#include <errno.h>
 
 vfs_node_t* dev_root = NULL;
 
-// null
 static int devfs_null_read(vfs_node_t* node, void* buf, size_t size, size_t offset) {
     (void)node; (void)buf; (void)size; (void)offset;
     return 0;
@@ -41,20 +43,47 @@ static vfs_ops_t devfs_zero_ops = {
     .find_node = NULL
 };
 
-// fb0
-#define FB_IOCTL_GET_INFO  0x4600
+#define FBIOGET_VSCREENINFO 0x4600
+#define FBIOPUT_VSCREENINFO 0x4601
+#define FBIOGET_FSCREENINFO 0x4602
+#define FBIOBLANK           0x4611
 
-typedef struct framebuffer_info {
-    uint64_t width;
-    uint64_t height;
-    uint64_t pitch;
-    uint16_t bits_per_pixel;
-    uint64_t size;
-} framebuffer_info_t;
+struct fb_bitfield {
+    uint32_t offset;
+    uint32_t length;
+    uint32_t msb_right;
+};
+
+struct fb_var_screeninfo {
+    uint32_t xres, yres, xres_virtual, yres_virtual, xoffset, yoffset;
+    uint32_t bits_per_pixel, grayscale;
+    struct fb_bitfield red, green, blue, transp;
+    uint32_t nonstd, activate, height, width, accel_flags;
+    uint32_t pixclock, left_margin, right_margin, upper_margin, lower_margin;
+    uint32_t hsync_len, vsync_len, sync, vmode, rotate;
+    uint32_t colorspace, reserved[4];
+};
+
+struct fb_fix_screeninfo {
+    char id[16];
+    uint32_t smem_start;
+    uint32_t smem_len;
+    uint32_t type, type_aux, visual;
+    uint16_t xpanstep, ypanstep, ywrapstep;
+    uint32_t line_length;
+    uint32_t mmio_start, mmio_len, accel;
+    uint16_t capabilities, reserved[3];
+};
+
+static uintptr_t devfs_fb0_phys(uint64_t offset) {
+    if (!framebuffer_addr || offset >= framebuffer_size) return 0;
+    return vmm_virt_to_phys(vmm_get_kernel_pml4(),
+                            (uintptr_t)framebuffer_addr + offset);
+}
 
 static int devfs_fb0_read(vfs_node_t* node, void* buf, size_t size, size_t offset) {
     (void)node;
-    if (!buf || !framebuffer_addr || offset >= framebuffer_size) return -1;
+    if (!buf || offset >= framebuffer_size) return -1;
     size_t available = framebuffer_size - offset;
     if (size > available) size = available;
     memcpy(buf, framebuffer_addr + offset, size);
@@ -63,28 +92,59 @@ static int devfs_fb0_read(vfs_node_t* node, void* buf, size_t size, size_t offse
 
 static int devfs_fb0_write(vfs_node_t* node, const void* buf, size_t size, size_t offset) {
     (void)node;
-    if (!buf || !framebuffer_addr || offset >= framebuffer_size) return -1;
+    if (!buf || offset >= framebuffer_size) return -1;
     size_t available = framebuffer_size - offset;
     if (size > available) size = available;
     memcpy(framebuffer_addr + offset, buf, size);
     return (int)size;
 }
 
+static int devfs_fb0_mmap(vfs_node_t* node, uint64_t offset, size_t len, vfs_mapping_t* out) {
+    (void)node;
+    uintptr_t phys = devfs_fb0_phys(offset);
+    if (!phys || len > framebuffer_size - offset) return -1;
+    out->phys = phys;
+    out->pte_flags = PTE_WC;
+    return 0;
+}
+
 static int devfs_fb0_ioctl(vfs_node_t* node, unsigned long request, void* argp) {
     (void)node;
-    if (!argp) return -1;
-    if (request == FB_IOCTL_GET_INFO) {
-        framebuffer_info_t info = {
-            .width = framebuffer_width,
-            .height = framebuffer_height,
-            .pitch = framebuffer_pitch,
-            .bits_per_pixel = framebuffer_bpp,
-            .size = framebuffer_size
-        };
-        memcpy(argp, &info, sizeof(info));
+    if (!argp || !framebuffer_addr) return -1;
+    if (request == FBIOGET_VSCREENINFO) {
+        struct fb_var_screeninfo v = {0};
+        v.xres = framebuffer_width;
+        v.yres = framebuffer_height;
+        v.xres_virtual = framebuffer_width;
+        v.yres_virtual = framebuffer_height;
+        v.bits_per_pixel = framebuffer_bpp;
+        v.red = (struct fb_bitfield){16, 8, 0};
+        v.green = (struct fb_bitfield){8, 8, 0};
+        v.blue = (struct fb_bitfield){0, 8, 0};
+        v.transp = (struct fb_bitfield){24, 8, 0};
+        v.activate = 1;
+        v.height = 270;
+        v.width = 270;
+        memcpy(argp, &v, sizeof(v));
         return 0;
     }
-    return -1;
+    if (request == FBIOPUT_VSCREENINFO) return -EINVAL;
+    if (request == FBIOGET_FSCREENINFO) {
+        struct fb_fix_screeninfo f = {0};
+        strcpy(f.id, "znu-fb");
+        f.smem_start = devfs_fb0_phys(0);
+        f.smem_len = framebuffer_size;
+        f.type = 5;
+        f.visual = 2;
+        f.line_length = framebuffer_pitch;
+        memcpy(argp, &f, sizeof(f));
+        return 0;
+    }
+    if (request == FBIOBLANK) {
+        terminal_set_enabled(*(int*)argp == 0);
+        return 0;
+    }
+    return -ENOTTY;
 }
 
 static vfs_ops_t devfs_fb0_ops = {
@@ -93,7 +153,8 @@ static vfs_ops_t devfs_fb0_ops = {
     .readdir = NULL,
     .create = NULL,
     .find_node = NULL,
-    .ioctl = devfs_fb0_ioctl
+    .ioctl = devfs_fb0_ioctl,
+    .mmap = devfs_fb0_mmap
 };
 
 vfs_node_t* devfs_get_root(void) {

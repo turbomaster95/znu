@@ -1,7 +1,7 @@
 # /bin/init: linked with jo.ld, shipped as .jo into sysroot/bin/init
 
 BINNAME := init
-SRCS ?= main.c
+SRCS ?= main.c csexp.c
 
 USER_FRAGMENT := 1
 srctree := $(abspath $(CURDIR)/..)

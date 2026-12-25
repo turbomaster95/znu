@@ -25,11 +25,11 @@ struct vfse_stat {
 };
 
 struct vfse_dirent {
-    uint32_t  d_ino;
-    uint32_t  d_off;
-    uint16_t  d_reclen;
-    uint8_t   d_type;
-    char      d_name[256];
+    uint64_t       d_ino;
+    int64_t        d_off;
+    unsigned short d_reclen;
+    unsigned char  d_type;
+    char           d_name[];
 };
 
 #define VFSE_O_RDONLY     0x0000
@@ -80,6 +80,7 @@ struct vfse_pipe {
     size_t write_pos;
     bool read_closed;
     bool write_closed;
+    int ref_count;
     semaphore_t data_sem;    // count = 1 when data is available
     semaphore_t space_sem;   // count = 1 when space is available
 };

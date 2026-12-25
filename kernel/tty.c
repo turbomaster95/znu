@@ -8,6 +8,7 @@
 #include <kernel/tty.h>
 #include <stdio.h>
 #include <page.h>
+#include <fcntl.h>
 
 extern void terminal_backspace(void);
 extern void terminal_putchar(char c);
@@ -152,7 +153,6 @@ long tty_write(tty_t* tty, const char* buf, size_t count) {
        char c = buf[i];
 
        if ((tty->termios.c_oflag & OPOST) && (tty->termios.c_oflag & ONLCR) && c == '\n') {
-          terminal_putchar('\r');
 	  debug_putcharn('\r');
        }
 
@@ -185,10 +185,10 @@ static int tty_vfs_read(vfs_node_t* node,
     bool nonblock = false;
 
     if (current_process) {
-        for (int i = 0; i < 32; i++) {
+        for (int i = 0; i < MAX_FILES; i++) {
             vfs_file_t* f = current_process->files[i];
             if (f && f->node == node) {
-                nonblock = (f->flags & 0x800) ? true : false; // O_NONBLOCK = 0x800
+                nonblock = (f->flags & O_NONBLOCK) != 0;
                 break;
             }
         }
@@ -218,9 +218,15 @@ static int tty_vfs_write(vfs_node_t* node,
     return (int)tty_write(target_tty, (const char*)buf, size);
 }
 
+static int tty_vfs_ioctl(vfs_node_t* node, unsigned long request, void* argp) {
+    (void)node;
+    return tty_ioctl(request, argp);
+}
+
 static vfs_ops_t tty_vfs_ops = {
     .read = tty_vfs_read,
-    .write = tty_vfs_write
+    .write = tty_vfs_write,
+    .ioctl = tty_vfs_ioctl
 };
 
 void tty_init(void) {

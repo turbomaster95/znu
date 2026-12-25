@@ -21,6 +21,8 @@ extern bool nx_supported;
 #define PTE_ACCESSED   (1ULL << 5)  // CPU sets this when accessed
 #define PTE_DIRTY      (1ULL << 6)  // CPU sets this when written to
 #define PTE_HUGE       (1ULL << 7)  // If set in PD/PDPT, points to 2MB/1GB page
+#define PTE_PAT        (1ULL << 7)
+#define PTE_WC         (PTE_PAT)
 #define PTE_GLOBAL     (1ULL << 8)  // Page is global (ignored in TLB flushes)
 #define PTE_NX         (1ULL << 63)
 

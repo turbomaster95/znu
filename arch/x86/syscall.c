@@ -12,12 +12,15 @@
 #include <errno.h>
 #include <kernel/display.h>
 #include <kernel/tty.h>
+
+extern tty_t ttys[MAX_TTYS];
 #include <elf.h>
 #include <fcntl.h>
 #include <entropy.h>
 #include <regs.h>
 #include <ipc.h>
 #include <znu_syscalls.h>
+#include <znu/uaccess.h>
 #include <sysctl.h>
 
 extern void hcf(void);
@@ -38,15 +41,12 @@ extern drbg_ctx_t k_drbg;
 #define EFER_SCE (1 << 0) // System Call Enable
 
 extern size_t keyboard_read(char* buf, size_t count);
+extern uint64_t timekeeper_timefromboot(void);
 
 #include <sys/stat.h>
 
 bool is_user_addr(void* ptr, size_t len) {
-    uintptr_t addr = (uintptr_t)ptr;
-    if (addr >= 0x0000800000000000ULL || (addr + len) > 0x0000800000000000ULL) {
-        return false;
-    }
-    return true;
+    return user_range_ok(ptr, len) != 0;
 }
 
 cpu_context_t main_cpu_context;
@@ -100,170 +100,574 @@ void x86_64_syscall_init(void) {
     asm volatile("wrmsr" : : "a"(low), "d"(high), "c"(EFER_MSR));
 }
 
+#define UIO_BUFSZ 4096
+
+#define AT_FDCWD            (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR        0x200
+#define AT_SYMLINK_FOLLOW   0x400
+#define AT_EMPTY_PATH       0x1000
+#define FD_CLOEXEC          1
+#define O_CLOEXEC           0x80000
+#define O_ACCMODE           3
+
+static const char* proc_cwd(void) {
+    return (current_process && current_process->cwd[0]) ? current_process->cwd : "/";
+}
+
+static int node_path(vfs_node_t* node, char* out, size_t cap) {
+    const char* parts[64];
+    int n = 0;
+    while (node && node->parent && n < 64) {
+        parts[n++] = node->name;
+        node = node->parent;
+    }
+    if (n >= 64) return -ENAMETOOLONG;
+    size_t off = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        int w = snprintf(out + off, cap - off, "/%s", parts[i]);
+        if (w < 0 || (size_t)w >= cap - off) return -ENAMETOOLONG;
+        off += (size_t)w;
+    }
+    if (off == 0) { out[0] = '/'; out[1] = '\0'; }
+    return 0;
+}
+
+static int resolve_at_path(int dirfd, const char* upath, char* out, size_t cap) {
+    char kpath[4096];
+    int r = takein_str(kpath, upath, sizeof(kpath));
+    if (r < 0) return r;
+    if (kpath[0] == '/') {
+        strncpy(out, kpath, cap - 1);
+        out[cap - 1] = '\0';
+        return 0;
+    }
+
+    char base[1024];
+    if (dirfd == AT_FDCWD) {
+        strncpy(base, proc_cwd(), sizeof(base) - 1);
+        base[sizeof(base) - 1] = '\0';
+    } else {
+        if (!current_process || dirfd < 0 || dirfd >= MAX_FILES ||
+            !current_process->files[dirfd] || !current_process->files[dirfd]->node)
+            return -EBADF;
+        vfs_node_t* dnode = current_process->files[dirfd]->node;
+        if (dnode->type != VFS_DIRECTORY) return -ENOTDIR;
+        r = node_path(dnode, base, sizeof(base));
+        if (r < 0) return r;
+    }
+
+    size_t blen = strlen(base);
+    if (blen && base[blen - 1] == '/') blen--;
+    int w = snprintf(out, cap, "%.*s/%s", (int)blen, base, kpath);
+    if (w < 0 || (size_t)w >= cap) return -ENAMETOOLONG;
+    return 0;
+}
+
+static int resolve_parent(const char* path, vfs_node_t** parent_out, char* name, size_t name_cap) {
+    char clean[4096];
+    strncpy(clean, path, sizeof(clean) - 1);
+    clean[sizeof(clean) - 1] = '\0';
+    size_t len = strlen(clean);
+    while (len > 1 && clean[len - 1] == '/') clean[--len] = '\0';
+
+    char* slash = strrchr(clean, '/');
+    if (!slash) return -EINVAL;
+    if (slash == clean) {
+        if (len == 1) return -EINVAL;
+        *parent_out = root_node;
+    } else {
+        *slash = '\0';
+        *parent_out = vfs_path_to_node(clean);
+    }
+    if (!*parent_out || (*parent_out)->type != VFS_DIRECTORY) return -ENOTDIR;
+
+    const char* leaf = slash + 1;
+    if (!leaf[0] || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) return -EINVAL;
+    strncpy(name, leaf, name_cap - 1);
+    name[name_cap - 1] = '\0';
+    return 0;
+}
+
 long sys_read(int fd, void* buf, size_t count) {
-    if (fd < 0 || fd >= MAX_FILES) return -1;
-    if (!buf || !is_user_addr(buf, count)) return -1;
-    if (!current_process) return -1;
-    
+    if (fd < 0 || fd >= MAX_FILES) return -EBADF;
+    if (!current_process) return -ESRCH;
+    current_process->wait_reason = WAIT_NONE;
+    current_process->wait_channel = NULL;
+
     vfs_file_t* file = current_process->files[fd];
+    if (!file) return -EBADF;
+    if (!buf || !user_range_ok(buf, count)) return -EFAULT;
 
-    if (!file) return -1;
+    if (file->pipe) {
+        struct vfse_pipe* p = file->pipe;
+        if (p->read_closed) return 0;
+        if ((file->flags & O_NONBLOCK)) {
+            if (!semaphore_try_wait(&p->data_sem)) return -EAGAIN;
+        } else {
+            semaphore_wait(&p->data_sem);
+        }
+        if (p->write_closed && p->read_pos == p->write_pos) return 0;
+        size_t n = 0;
+        uint8_t* dst = (uint8_t*)buf;
+        while (n < count && p->read_pos != p->write_pos) {
+            dst[n++] = p->buffer[p->read_pos++];
+            if (p->read_pos >= p->size) p->read_pos = 0;
+        }
+        semaphore_signal(&p->space_sem);
+        return (long)n;
+    }
 
-    int ret = file->node->ops->read(
-  	  file->node,
-  	  buf,
-  	  count,
-  	  file->pos
-    );
-    if (ret > 0) file->pos += ret;
-    return (long)ret;
+    if (!file->node || !file->node->ops || !file->node->ops->read)
+        return -EBADF;
+
+    uint8_t kbuf[UIO_BUFSZ];
+    size_t done = 0;
+    while (done < count) {
+        size_t chunk = count - done;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        int ret = file->node->ops->read(file->node, kbuf, chunk, file->pos + done);
+        if (ret == -EAGAIN && done == 0) return -EAGAIN;
+        if (ret < 0) return done ? (long)done : (long)ret;
+        if (ret == 0) break;
+        if (takeout((uint8_t*)buf + done, kbuf, (size_t)ret) < 0)
+            return done ? (long)done : -EFAULT;
+        done += (size_t)ret;
+        if ((size_t)ret < chunk) break;
+    }
+    file->pos += done;
+    return (long)done;
 }
 
 long sys_write(int fd, const void* buf, size_t count) {
-    if (!current_process) return -1;
-
-    if (fd < 0 || fd >= MAX_FILES)
-        return -1;
-
-    if (!buf || !is_user_addr((void*)buf, count))
-        return -1;
+    if (!current_process) return -ESRCH;
+    if (fd < 0 || fd >= MAX_FILES) return -EBADF;
+    if (!buf || !user_range_ok(buf, count)) return -EFAULT;
 
     vfs_file_t* file = current_process->files[fd];
+    if (!file) return -EBADF;
+    if (!(file->flags & O_WRONLY) && !(file->flags & O_RDWR))
+        return -EBADF;
 
-    if (!file) return -1;
+    if (file->pipe) {
+        struct vfse_pipe* p = file->pipe;
+        if (p->write_closed) return -EPIPE;
+        if ((file->flags & O_NONBLOCK)) {
+            if (!semaphore_try_wait(&p->space_sem)) return -EAGAIN;
+        } else {
+            semaphore_wait(&p->space_sem);
+        }
+        if (p->read_closed) return -EPIPE;
+        size_t n = 0;
+        const uint8_t* src = (const uint8_t*)buf;
+        while (n < count) {
+            size_t next = (p->write_pos + 1) % p->size;
+            if (next == p->read_pos) break;
+            p->buffer[p->write_pos] = src[n++];
+            p->write_pos = next;
+        }
+        semaphore_signal(&p->data_sem);
+        return (long)n;
+    }
 
-    if (!(file->flags & O_WRONLY) &&
-        !(file->flags & O_RDWR))
-        return -1;
+    if (!file->node || !file->node->ops || !file->node->ops->write)
+        return -EBADF;
 
-    int ret = file->node->ops->write(
-  	  file->node,
-  	  buf,
-  	  count,
-  	  file->pos
-    );
-
-    if (ret > 0)
-        file->pos += ret;
-
-    return (long)ret;
+    uint8_t kbuf[UIO_BUFSZ];
+    size_t done = 0;
+    while (done < count) {
+        size_t chunk = count - done;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        if (takein(kbuf, (const uint8_t*)buf + done, chunk) < 0)
+            return done ? (long)done : -EFAULT;
+        int ret = file->node->ops->write(file->node, kbuf, chunk, file->pos + done);
+        if (ret < 0) return done ? (long)done : (long)ret;
+        if (ret == 0) break;
+        done += (size_t)ret;
+        if ((size_t)ret < chunk) break;
+    }
+    file->pos += done;
+    return (long)done;
 }
 
-int sys_open(const char* path, int flags) {
-    if (!path) return -EFAULT;
-    if (!is_user_addr((void*)path, 1)) return -EFAULT;
+static int k_open(int dirfd, const char* upath, int flags, uint32_t mode) {
     if (!current_process) return -EPERM;
-
-    if (is_user_addr((void*)path, 8)) {
-//        debugln("[sys] DEBUG: Path points to: '%c%c%c%c'", 
-  //              path[0], path[1], path[2], path[3]);
-    }
-
-    stac();
-    char kpath[256];
-    size_t i;
-    for (i = 0; i < 255; i++) {
-        if (!is_user_addr((void*)&path[i], 1)) {
-            clac();
-            return -EFAULT;
-        }
-        kpath[i] = path[i];
-        if (kpath[i] == '\0') break;
-    }
-    kpath[i] = '\0';
-    clac();
-
-    if (kpath[0] == '\0') return -ENOENT;
-
     char abspath[4096];
-    vfse_resolve_path(kpath, abspath, sizeof(abspath));
-    
+    int r = resolve_at_path(dirfd, upath, abspath, sizeof(abspath));
+    if (r < 0) return r;
+
     vfs_node_t* node = vfs_path_to_node(abspath);
     if (!node && (flags & O_CREAT)) {
-        char* last_slash = strrchr(abspath, '/');
-        if (!last_slash) return -ENOENT; // Should not happen with absolute paths
-        
-        char filename[128];
-        strncpy(filename, last_slash + 1, 127);
-        *last_slash = '\0'; // abspath is now the parent directory path
-        
-        vfs_node_t* parent = vfs_path_to_node(strlen(abspath) == 0 ? "/" : abspath);
-        
-        if (parent && parent->ops->create) {
-            node = parent->ops->create(parent, filename, VFS_FILE);
-        } else {
-            return -EROFS; // Error: Read-only file system
-        }
+        vfs_node_t* parent;
+        char name[128];
+        r = resolve_parent(abspath, &parent, name, sizeof(name));
+        if (r < 0) return r;
+        uint32_t perm = (mode ? (mode & 0777) : 0666) & ~current_process->umask;
+        r = vfs_create_node_at(parent, name, perm);
+        if (r < 0) return r;
+        node = vfs_find_child(parent, name);
+    } else if (node && (flags & O_CREAT) && (flags & O_EXCL)) {
+        return -EEXIST;
     }
-    if (!node) return -ENOENT; // File not found
-
+    if (!node) return -ENOENT;
     if ((flags & O_DIRECTORY) && node->type != VFS_DIRECTORY) return -ENOTDIR;
+    if ((flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR)) && node->type == VFS_FILE)
+        node->size = 0;
 
-    for (int i = 3; i < MAX_FILES; i++) {
+    for (int i = 0; i < MAX_FILES; i++) {
         if (current_process->files[i] == NULL) {
-            vfs_file_t* file = (vfs_file_t*)kmalloc(sizeof(vfs_file_t));
+            vfs_file_t* file = kzalloc(sizeof(vfs_file_t));
             if (!file) return -ENOMEM;
-
             file->node = node;
-            file->pos = 0;
+            file->pos = (flags & O_APPEND) ? node->size : 0;
             file->flags = flags;
+            file->fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
             current_process->files[i] = file;
             return i;
         }
     }
-    
     return -EMFILE;
 }
 
+int sys_open(const char* path, int flags) {
+    return k_open(AT_FDCWD, path, flags, 0666);
+}
+
+int sys_openat(int dirfd, const char* path, int flags, uint32_t mode) {
+    return k_open(dirfd, path, flags, mode);
+}
+
 int sys_close(int fd) {
-    if (fd < 3) return -1;
-    if (fd < 0 || fd >= MAX_FILES) return -1;
-    if (current_process->files[fd]) {
-        kfree(current_process->files[fd]);
-        current_process->files[fd] = NULL;
-        return 0;
+    if (!current_process || fd < 0 || fd >= MAX_FILES) return -EBADF;
+    vfs_file_t* file = current_process->files[fd];
+    if (!file) return -EBADF;
+    current_process->files[fd] = NULL;
+
+    if (file->pipe) {
+        struct vfse_pipe* p = file->pipe;
+        if ((file->flags & O_ACCMODE) == O_RDONLY) p->read_closed = true;
+        else p->write_closed = true;
+        semaphore_signal(&p->data_sem);
+        semaphore_signal(&p->space_sem);
+        if (--p->ref_count <= 0) {
+            if (p->buffer) kfree(p->buffer);
+            kfree(p);
+        }
     }
-    return -1;
+    kfree(file);
+    return 0;
+}
+
+static int k_pipe(int fds[2], int flags) {
+    if (!current_process || !fds) return -EFAULT;
+    struct vfse_pipe* p = kmalloc(sizeof(*p));
+    if (!p) return -ENOMEM;
+    p->size = 4096;
+    p->buffer = kmalloc(p->size);
+    if (!p->buffer) { kfree(p); return -ENOMEM; }
+    p->read_pos = 0;
+    p->write_pos = 0;
+    p->read_closed = false;
+    p->write_closed = false;
+    p->ref_count = 2;
+    semaphore_init(&p->data_sem, 0);
+    semaphore_init(&p->space_sem, 1);
+
+    int rfd = -1, wfd = -1;
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (!current_process->files[i]) { rfd = i; break; }
+    }
+    for (int i = (rfd >= 0 ? rfd + 1 : 0); i < MAX_FILES; i++) {
+        if (!current_process->files[i]) { wfd = i; break; }
+    }
+    if (rfd < 0 || wfd < 0) { kfree(p->buffer); kfree(p); return -EMFILE; }
+
+    vfs_file_t* r = kzalloc(sizeof(vfs_file_t));
+    vfs_file_t* w = kzalloc(sizeof(vfs_file_t));
+    if (!r || !w) {
+        if (r) kfree(r);
+        if (w) kfree(w);
+        kfree(p->buffer);
+        kfree(p);
+        return -ENOMEM;
+    }
+    r->pipe = p;
+    w->pipe = p;
+    r->flags = O_RDONLY | (flags & O_NONBLOCK);
+    w->flags = O_WRONLY | (flags & O_NONBLOCK);
+    current_process->files[rfd] = r;
+    current_process->files[wfd] = w;
+    fds[0] = rfd;
+    fds[1] = wfd;
+    return 0;
+}
+
+static int k_dup(int oldfd) {
+    if (!current_process || oldfd < 0 || oldfd >= MAX_FILES ||
+        !current_process->files[oldfd]) return -EBADF;
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (!current_process->files[i]) {
+            vfs_file_t* nf = dup_file(current_process->files[oldfd]);
+            if (!nf) return -ENOMEM;
+            current_process->files[i] = nf;
+            return i;
+        }
+    }
+    return -EMFILE;
+}
+
+static int k_dup2(int oldfd, int newfd, int flags) {
+    if (!current_process || oldfd < 0 || oldfd >= MAX_FILES ||
+        newfd < 0 || newfd >= MAX_FILES || !current_process->files[oldfd]) return -EBADF;
+    if (oldfd == newfd) return newfd;
+    if (current_process->files[newfd]) {
+        int r = sys_close(newfd);
+        if (r < 0) return r;
+    }
+    vfs_file_t* nf = dup_file(current_process->files[oldfd]);
+    if (!nf) return -ENOMEM;
+    nf->fd_flags = flags ? FD_CLOEXEC : 0;
+    current_process->files[newfd] = nf;
+    return newfd;
+}
+
+static int k_mkdirat(int dirfd, const char* upath, uint32_t mode) {
+    char abspath[4096];
+    int r = resolve_at_path(dirfd, upath, abspath, sizeof(abspath));
+    if (r < 0) return r;
+    vfs_node_t* parent;
+    char name[128];
+    r = resolve_parent(abspath, &parent, name, sizeof(name));
+    if (r < 0) return r;
+    uint32_t perm = (mode ? (mode & 0777) : 0777) & ~current_process->umask;
+    return vfs_mkdir_node(parent, name, perm);
+}
+
+static int k_unlinkat(int dirfd, const char* upath, int flags) {
+    char abspath[4096];
+    int r = resolve_at_path(dirfd, upath, abspath, sizeof(abspath));
+    if (r < 0) return r;
+    vfs_node_t* parent;
+    char name[128];
+    r = resolve_parent(abspath, &parent, name, sizeof(name));
+    if (r < 0) return r;
+    return vfs_unlink_node(parent, name, (flags & AT_REMOVEDIR) != 0);
+}
+
+static int k_symlinkat(const char* utarget, int dirfd, const char* ulinkpath) {
+    char target[4096], abspath[4096];
+    int r = takein_str(target, utarget, sizeof(target));
+    if (r < 0) return r;
+    r = resolve_at_path(dirfd, ulinkpath, abspath, sizeof(abspath));
+    if (r < 0) return r;
+    vfs_node_t* parent;
+    char name[128];
+    r = resolve_parent(abspath, &parent, name, sizeof(name));
+    if (r < 0) return r;
+    return vfs_symlink_node(parent, name, target);
+}
+
+static int k_readlinkat(int dirfd, const char* upath, char* ubuf, size_t bufsize) {
+    char abspath[4096];
+    int r = resolve_at_path(dirfd, upath, abspath, sizeof(abspath));
+    if (r < 0) return r;
+    vfs_node_t* node = vfs_path_to_node_nofollow(abspath);
+    if (!node) return -ENOENT;
+    if (node->type != VFS_SYMLINK || !node->link_target) return -EINVAL;
+    size_t len = strlen(node->link_target);
+    if (len > bufsize) len = bufsize;
+    if (len && (!ubuf || takeout(ubuf, node->link_target, len) < 0)) return -EFAULT;
+    return (int)len;
+}
+
+static int k_renameat(int olddirfd, const char* uold, int newdirfd, const char* unew) {
+    char oldpath[4096], newpath[4096];
+    int r = resolve_at_path(olddirfd, uold, oldpath, sizeof(oldpath));
+    if (r < 0) return r;
+    r = resolve_at_path(newdirfd, unew, newpath, sizeof(newpath));
+    if (r < 0) return r;
+    vfs_node_t *op, *np;
+    char on[128], nn[128];
+    r = resolve_parent(oldpath, &op, on, sizeof(on));
+    if (r < 0) return r;
+    r = resolve_parent(newpath, &np, nn, sizeof(nn));
+    if (r < 0) return r;
+    return vfs_rename_node(op, on, np, nn);
+}
+
+static int k_fchmodat(int dirfd, const char* upath, uint32_t mode, int flags) {
+    char abspath[4096];
+    int r = resolve_at_path(dirfd, upath, abspath, sizeof(abspath));
+    if (r < 0) return r;
+    vfs_node_t* node = (flags & AT_SYMLINK_NOFOLLOW)
+        ? vfs_path_to_node_nofollow(abspath) : vfs_path_to_node(abspath);
+    if (!node) return -ENOENT;
+    node->mode = mode & 0777;
+    return 0;
+}
+
+static int k_faccessat(int dirfd, const char* upath, int mode, int flags) {
+    char abspath[4096];
+    int r = resolve_at_path(dirfd, upath, abspath, sizeof(abspath));
+    if (r < 0) return r;
+    vfs_node_t* node = (flags & AT_SYMLINK_NOFOLLOW)
+        ? vfs_path_to_node_nofollow(abspath) : vfs_path_to_node(abspath);
+    return node ? 0 : -ENOENT;
+}
+
+static int k_ftruncate(int fd, uint64_t len) {
+    if (!current_process || fd < 0 || fd >= MAX_FILES) return -EBADF;
+    vfs_file_t* f = current_process->files[fd];
+    if (!f || !f->node || f->node->type != VFS_FILE) return -EINVAL;
+    if (!(f->flags & (O_WRONLY | O_RDWR))) return -EBADF;
+    if (len > f->node->size) {
+        void* nb = krealloc((void*)f->node->data, len);
+        if (!nb) return -ENOMEM;
+        memset((uint8_t*)nb + f->node->size, 0, len - f->node->size);
+        f->node->data = (uintptr_t)nb;
+    }
+    f->node->size = len;
+    return 0;
+}
+
+#define POLLIN      0x001
+#define POLLOUT     0x004
+#define POLLERR     0x008
+#define POLLHUP     0x010
+#define POLLNVAL    0x020
+
+struct pollfd {
+    int fd;
+    short events;
+    short revents;
+};
+
+static short poll_revents(vfs_file_t* f) {
+    if (f->pipe) {
+        struct vfse_pipe* p = f->pipe;
+        short r = 0;
+        bool rdonly = (f->flags & O_ACCMODE) == O_RDONLY;
+        bool wronly = (f->flags & O_ACCMODE) == O_WRONLY;
+        if (!rdonly) {
+            if (p->read_pos != p->write_pos || p->read_closed)
+                r |= POLLOUT | (p->read_closed ? POLLHUP : 0);
+        }
+        if (!wronly) {
+            if (p->read_pos != p->write_pos || p->write_closed)
+                r |= POLLIN | (p->write_closed ? POLLHUP : 0);
+        }
+        return r;
+    }
+    if (!f->node) return POLLNVAL;
+    if (f->node == tty_devices[0].node || f->node == tty_devices[1].node) {
+        tty_t* t = (f->node == tty_devices[1].node)
+            ? tty_devices[1].tty : &ttys[active_tty];
+        short r = POLLOUT;
+        if (t && t->cooked_head != t->cooked_tail) r |= POLLIN;
+        return r;
+    }
+    return POLLIN | POLLOUT;
+}
+
+static int k_poll(struct pollfd* ufds, unsigned long nfds, int timeout) {
+    if (nfds > 1024 || (nfds && !ufds) || !user_range_ok(ufds, nfds * sizeof(struct pollfd)))
+        return -EINVAL;
+    if (!current_process) return -ENOSYS;
+
+    struct pollfd* pfds = nfds ? kzalloc(nfds * sizeof(struct pollfd)) : NULL;
+    if (nfds && !pfds) return -ENOMEM;
+    if (nfds && takein(pfds, ufds, nfds * sizeof(struct pollfd)) < 0) {
+        kfree(pfds);
+        return -EFAULT;
+    }
+
+    int ready = 0;
+    for (int elapsed = 0; ; elapsed++) {
+        ready = 0;
+        for (unsigned long i = 0; i < nfds; i++) {
+            short rev = 0;
+            int fd = pfds[i].fd;
+            if (fd >= 0) {
+                if (fd >= MAX_FILES || !current_process->files[fd])
+                    rev = POLLNVAL;
+                else
+                    rev = poll_revents(current_process->files[fd]) & (pfds[i].events | POLLERR | POLLHUP);
+            }
+            pfds[i].revents = rev;
+            if (rev) ready++;
+        }
+        if (ready || timeout == 0 || (timeout > 0 && elapsed >= timeout)) break;
+        sleep(1);
+    }
+
+    int r = (nfds && takeout(ufds, pfds, nfds * sizeof(struct pollfd)) < 0) ? -EFAULT : ready;
+    kfree(pfds);
+    return r;
+}
+
+static unsigned char vfs_to_dtype(int type) {
+    switch (type) {
+        case VFS_DIRECTORY: return DT_DIR;
+        case VFS_FILE:      return DT_REG;
+        case VFS_DEVICE:    return DT_CHR;
+        case VFS_SYMLINK:   return DT_LNK;
+        default:            return DT_UNKNOWN;
+    }
+}
+
+static int count_dirents(const uint8_t* buf, int bytes) {
+    int n = 0;
+    for (int off = 0; off + 19 <= bytes; ) {
+        const struct linux_dirent64* d = (const struct linux_dirent64*)(buf + off);
+        if (d->d_reclen < 19 || off + d->d_reclen > bytes) break;
+        off += d->d_reclen;
+        n++;
+    }
+    return n;
 }
 
 int sys_getdents(int fd, void* buf, size_t count) {
+    if (!current_process || fd < 0 || fd >= MAX_FILES) return -EBADF;
     vfs_file_t* file = current_process->files[fd];
-    if (!file || file->node->type != VFS_DIRECTORY) return -1;
+    if (!file || !file->node) return -EBADF;
+    if (file->node->type != VFS_DIRECTORY) return -ENOTDIR;
+    if (!buf || !user_range_ok(buf, count)) return -EFAULT;
 
     if (file->node->is_mountpoint && file->node->ops->readdir) {
-        int bytes = file->node->ops->readdir(file->node, file->pos, buf, count);
+        uint8_t kbuf[UIO_BUFSZ];
+        size_t cap = count < sizeof(kbuf) ? count : sizeof(kbuf);
+        int bytes = file->node->ops->readdir(file->node, file->pos, kbuf, cap);
         if (bytes > 0) {
-            file->pos += (bytes / sizeof(znu_dirent_t));
+            if (takeout(buf, kbuf, (size_t)bytes) < 0) return -EFAULT;
+            file->pos += count_dirents(kbuf, bytes);
         }
         return bytes;
     }
 
-    znu_dirent_t kdent;
-    int read = 0;
-    int skip = file->pos;
-    
     vfs_node_t* child = file->node->children;
-    for (int i = 0; i < skip && child; i++) {
-        child = child->next;
-    }
+    for (int i = 0; i < (int)file->pos && child; i++) child = child->next;
 
-    uint8_t* user_ptr = (uint8_t*)buf;
-    int count_found = 0;
+    int read = 0;
     while (child) {
-        count_found++;
-        if (read + sizeof(znu_dirent_t) <= count) {
-            memset(&kdent, 0, sizeof(kdent));
-            strncpy(kdent.name, child->name, 127);
-            kdent.type = child->type;
-            kdent.size = child->size;
-            
-            memcpy(user_ptr + read, &kdent, sizeof(kdent));
-            read += sizeof(znu_dirent_t);
-            file->pos++;
-        }
+        size_t namelen = strlen(child->name);
+        if (namelen >= 480) namelen = 479;
+        int reclen = (19 + namelen + 1 + 7) & ~7;
+        if (read + reclen > count) break;
+
+        uint8_t rec[512] = {0};
+        struct linux_dirent64* dent = (struct linux_dirent64*)rec;
+        dent->d_ino = (uint64_t)(uintptr_t)child;
+        dent->d_off = (int64_t)file->pos + 1;
+        dent->d_reclen = (unsigned short)reclen;
+        dent->d_type = vfs_to_dtype(child->type);
+        memcpy(dent->d_name, child->name, namelen);
+
+        if (takeout((uint8_t*)buf + read, rec, (size_t)reclen) < 0)
+            return read ? read : -EFAULT;
+        read += reclen;
+        file->pos++;
         child = child->next;
     }
-
     return read;
 }
 
@@ -288,8 +692,8 @@ extern uint64_t pmm_get_free_pages(void);
 extern int process_count;
 
 int sys_sysinfo(struct sysinfo* info) {
-    if (!info || !is_user_addr(info, sizeof(struct sysinfo))) return -1;
-    
+    if (!info || !user_range_ok(info, sizeof(struct sysinfo))) return -EFAULT;
+
     struct sysinfo kinfo;
     memset(&kinfo, 0, sizeof(kinfo));
     
@@ -306,58 +710,154 @@ int sys_sysinfo(struct sysinfo* info) {
     }
     kinfo.mem_unit = 1;
     
-    memcpy(info, &kinfo, sizeof(struct sysinfo));
-    return 0;
+    return takeout(info, &kinfo, sizeof(struct sysinfo));
+}
+
+static void fill_stat(vfs_node_t* node, struct stat* kstat) {
+    memset(kstat, 0, sizeof(*kstat));
+    kstat->st_dev = 0;
+    kstat->st_ino = (ino_t)(uintptr_t)node;
+    kstat->st_nlink = 1;
+    kstat->st_uid = node->uid;
+    kstat->st_gid = node->gid;
+    kstat->st_size = (node->type == VFS_SYMLINK && node->link_target)
+        ? strlen(node->link_target) : node->size;
+    kstat->st_blksize = 4096;
+    kstat->st_blocks = (kstat->st_size + 511) / 512;
+    int perm = node->mode ? (node->mode & 0777)
+        : (node->type == VFS_DEVICE ? 0666 : 0755);
+    if (node->type == VFS_FILE) kstat->st_mode = S_IFREG | perm;
+    else if (node->type == VFS_DIRECTORY) kstat->st_mode = S_IFDIR | perm;
+    else if (node->type == VFS_DEVICE) kstat->st_mode = S_IFCHR | perm;
+    else if (node->type == VFS_SYMLINK) kstat->st_mode = S_IFLNK | 0777;
+}
+
+static int stat_path(const char* upath, struct stat* buf, bool follow) {
+    if (!buf || !user_range_ok(buf, sizeof(struct stat))) return -EFAULT;
+    char kpath[4096];
+    int pr = resolve_at_path(AT_FDCWD, upath, kpath, sizeof(kpath));
+    if (pr < 0) return pr;
+    vfs_node_t* node = follow ? vfs_path_to_node(kpath) : vfs_path_to_node_nofollow(kpath);
+    if (!node) return -ENOENT;
+    struct stat kstat;
+    fill_stat(node, &kstat);
+    return takeout(buf, &kstat, sizeof(struct stat));
 }
 
 int sys_stat(const char* path, struct stat* buf) {
-    if (!path || !is_user_addr((void*)path, 1)) return -1;
-    if (!buf || !is_user_addr(buf, sizeof(struct stat))) return -1;
+    return stat_path(path, buf, true);
+}
 
-    char kpath[256];
-    size_t i;
-    for (i = 0; i < 255; i++) {
-        if (!is_user_addr((void*)&path[i], 1)) return -1;
-        kpath[i] = path[i];
-        if (kpath[i] == '\0') break;
-    }
-    kpath[i] = '\0';
-
-    vfs_node_t* node = vfs_path_to_node(kpath);
-    if (!node) return -1;
-
-    struct stat kstat;
-    memset(&kstat, 0, sizeof(kstat));
-    kstat.st_size = node->size;
-    kstat.st_uid = node->uid;
-    kstat.st_gid = node->gid;
-    
-    if (node->type == VFS_FILE) kstat.st_mode = S_IFREG | 0755;
-    else if (node->type == VFS_DIRECTORY) kstat.st_mode = S_IFDIR | 0755;
-    
-    memcpy(buf, &kstat, sizeof(struct stat));
-    return 0;
+int sys_lstat(const char* path, struct stat* buf) {
+    return stat_path(path, buf, false);
 }
 
 int sys_fstat(int fd, struct stat* buf) {
-    if (fd < 0 || fd >= MAX_FILES) return -1;
-    if (!buf || !is_user_addr(buf, sizeof(struct stat))) return -1;
-    if (!current_process || !current_process->files[fd]) return -1;
+    if (fd < 0 || fd >= MAX_FILES) return -EBADF;
+    if (!buf || !user_range_ok(buf, sizeof(struct stat))) return -EFAULT;
+    if (!current_process || !current_process->files[fd]) return -EBADF;
 
-    vfs_node_t* node = current_process->files[fd]->node;
-    if (!node) return -1;
-
+    vfs_file_t* file = current_process->files[fd];
     struct stat kstat;
-    memset(&kstat, 0, sizeof(kstat));
-    kstat.st_size = node->size;
-    kstat.st_uid = node->uid;
-    kstat.st_gid = node->gid;
-    
-    if (node->type == VFS_FILE) kstat.st_mode = S_IFREG | 0755;
-    else if (node->type == VFS_DIRECTORY) kstat.st_mode = S_IFDIR | 0755;
+    if (file->pipe) {
+        memset(&kstat, 0, sizeof(kstat));
+        kstat.st_mode = S_IFIFO | 0600;
+        kstat.st_nlink = 1;
+        kstat.st_blksize = 4096;
+        return takeout(buf, &kstat, sizeof(kstat));
+    }
+    vfs_node_t* node = file->node;
+    if (!node) return -EBADF;
 
-    memcpy(buf, &kstat, sizeof(struct stat));
-    return 0;
+    fill_stat(node, &kstat);
+    return takeout(buf, &kstat, sizeof(struct stat));
+}
+
+long sys_lseek(int fd, int64_t off, int whence) {
+    if (!current_process || fd < 0 || fd >= MAX_FILES) return -EBADF;
+    vfs_file_t* f = current_process->files[fd];
+    if (!f || !f->node) return -EBADF;
+    int64_t base;
+    if (whence == 0) base = 0;
+    else if (whence == 1) base = (int64_t)f->pos;
+    else if (whence == 2) {
+        if (f->node->type != VFS_FILE) return -ESPIPE;
+        base = (int64_t)f->node->size;
+    } else return -EINVAL;
+    int64_t np = base + off;
+    if (np < 0) return -EINVAL;
+    f->pos = (size_t)np;
+    return np;
+}
+
+long sys_pread(int fd, void* buf, size_t count, uint64_t offset) {
+    if (!current_process || fd < 0 || fd >= MAX_FILES) return -EBADF;
+    vfs_file_t* file = current_process->files[fd];
+    if (!file || !file->node || !file->node->ops || !file->node->ops->read) return -EBADF;
+    if (!buf || !user_range_ok(buf, count)) return -EFAULT;
+    uint8_t kbuf[UIO_BUFSZ];
+    size_t done = 0;
+    while (done < count) {
+        size_t chunk = count - done;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        int ret = file->node->ops->read(file->node, kbuf, chunk, (size_t)(offset + done));
+        if (ret < 0) return done ? (long)done : (long)ret;
+        if (ret == 0) break;
+        if (takeout((uint8_t*)buf + done, kbuf, (size_t)ret) < 0)
+            return done ? (long)done : -EFAULT;
+        done += (size_t)ret;
+        if ((size_t)ret < chunk) break;
+    }
+    return (long)done;
+}
+
+long sys_pwrite(int fd, const void* buf, size_t count, uint64_t offset) {
+    if (!current_process || fd < 0 || fd >= MAX_FILES) return -EBADF;
+    vfs_file_t* file = current_process->files[fd];
+    if (!file || !file->node || !file->node->ops || !file->node->ops->write) return -EBADF;
+    if (!buf || !user_range_ok(buf, count)) return -EFAULT;
+    uint8_t kbuf[UIO_BUFSZ];
+    size_t done = 0;
+    while (done < count) {
+        size_t chunk = count - done;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        if (takein(kbuf, (const uint8_t*)buf + done, chunk) < 0)
+            return done ? (long)done : -EFAULT;
+        int ret = file->node->ops->write(file->node, kbuf, chunk, (size_t)(offset + done));
+        if (ret < 0) return done ? (long)done : (long)ret;
+        if (ret == 0) break;
+        done += (size_t)ret;
+        if ((size_t)ret < chunk) break;
+    }
+    return (long)done;
+}
+
+long sys_fcntl(int fd, int cmd, long arg) {
+    if (!current_process || fd < 0 || fd >= MAX_FILES) return -EBADF;
+    vfs_file_t* f = current_process->files[fd];
+    if (!f) return -EBADF;
+    if (cmd == 3) return f->flags;
+    if (cmd == 1) return f->fd_flags;
+    if (cmd == 2) { f->fd_flags = (int)arg & FD_CLOEXEC; return 0; }
+    if (cmd == 4) {
+        f->flags = (f->flags & ~(O_NONBLOCK | O_APPEND)) | ((int)arg & (O_NONBLOCK | O_APPEND));
+        return 0;
+    }
+    if (cmd == 0 || cmd == 1030) {
+        int minfd = (int)arg;
+        if (minfd < 0 || minfd >= MAX_FILES) return -EINVAL;
+        for (int i = minfd; i < MAX_FILES; i++) {
+            if (!current_process->files[i]) {
+                vfs_file_t* nf = dup_file(f);
+                if (!nf) return -ENOMEM;
+                if (cmd == 1030) nf->fd_flags = FD_CLOEXEC;
+                current_process->files[i] = nf;
+                return i;
+            }
+        }
+        return -EMFILE;
+    }
+    return -EINVAL;
 }
 
 // Pack a loader request as: path\0 argv[]\0 \0 envp[]\0 \0 (<= ZIPC_MAX_DATA).
@@ -382,8 +882,32 @@ static uint32_t loader_pack_args(uint8_t *buf, uint32_t cap,
 #undef LOADER_PUT
 }
 
-int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
-    if (!current_process) return -1;
+#define MAX_USER_ARGS 256
+
+static char** takein_argv(char *const *uarr) {
+    if (!uarr || !user_range_ok(uarr, sizeof(char*))) return NULL;
+    char **out = kzalloc(sizeof(char*) * (MAX_USER_ARGS + 1));
+    if (!out) return NULL;
+    int n = 0;
+    for (; n < MAX_USER_ARGS; n++) {
+        char *u_arg;
+        if (takein(&u_arg, &uarr[n], sizeof(char*)) < 0) goto fail;
+        if (!u_arg) break;
+        char *k_arg = kmalloc(256);
+        if (!k_arg) goto fail;
+        if (takein_str(k_arg, u_arg, 256) < 0) { kfree(k_arg); goto fail; }
+        out[n] = k_arg;
+    }
+    out[n] = NULL;
+    return out;
+fail:
+    for (int i = 0; i < n; i++) kfree(out[i]);
+    kfree(out);
+    return NULL;
+}
+
+long sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
+    if (!current_process) return -ESRCH;
 
     // Re-entered after an elfd RPC blocked us? Consume the reply first.
     {
@@ -391,83 +915,34 @@ int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
         long rr = zipc_loader_result(word, NULL, 0, &rlen);
         if (rr == 1) {
             if ((int64_t)word[0] < 0) return (long)(int64_t)word[0];
-            // proc_start() parented the child to elfd; give it back so the
-            // * original caller (usually init) can wait() for it.
             proc_api_reparent(word[1], current_process->pid);
-            return (long)word[1];                   // new pid
+            return (long)word[1];
         }
         if (rr == -EAGAIN) {
-            return zipc_loader_call(regs, "elfd", 0, 0, 0, NULL, 0);  // re-park, rewind rip
+            return zipc_loader_call(regs, "elfd", 0, 0, 0, NULL, 0);
         }
         if (rr < 0) return rr;
     }
 
-    if (!path || !is_user_addr((void*)path, 1)) return -1;
-    stac();
     char kpath[256];
-    size_t i;
-    for (i = 0; i < 255; i++) {
-        if (!is_user_addr((void*)&path[i], 1)) { clac(); return -1; }
-        kpath[i] = path[i];
-        if (kpath[i] == '\0') break;
-    }
-    kpath[i] = '\0';
-
+    int pr = takein_str(kpath, path, sizeof(kpath));
+    if (pr < 0) return pr;
 
     vfs_node_t* node = vfs_path_to_node(kpath);
-    if (!node || node->type != VFS_FILE) {
-        clac();
-        return -1;
-    }
+    if (!node) return -ENOENT;
+    if (node->type != VFS_FILE) return -EACCES;
 
-    char** k_argv = NULL;
-    if (argv && is_user_addr(argv, sizeof(char*))) {
-        int argc = 0;
-        while (is_user_addr(&argv[argc], sizeof(char*)) && argv[argc]) argc++;
-        k_argv = kmalloc(sizeof(char*) * (argc + 1));
-        for (int j = 0; j < argc; j++) {
-            char* u_arg = argv[j];
-            char* k_arg = kmalloc(256);
-            int l;
-            for (l = 0; l < 255; l++) {
-                if (!is_user_addr(&u_arg[l], 1)) break;
-                k_arg[l] = u_arg[l];
-                if (k_arg[l] == '\0') break;
-            }
-            k_arg[l] = '\0';
-            k_argv[j] = k_arg;
-        }
-        k_argv[argc] = NULL;
-    }
-
-    char** k_envp = NULL;
-    if (envp && is_user_addr(envp, sizeof(char*))) {
-        int envc = 0;
-        while (is_user_addr(&envp[envc], sizeof(char*)) && envp[envc]) envc++;
-        k_envp = kmalloc(sizeof(char*) * (envc + 1));
-        for (int j = 0; j < envc; j++) {
-            char* u_env = envp[j];
-            char* k_env = kmalloc(256);
-            int l;
-            for (l = 0; l < 255; l++) {
-                if (!is_user_addr(&u_env[l], 1)) break;
-                k_env[l] = u_env[l];
-                if (k_env[l] == '\0') break;
-            }
-            k_env[l] = '\0';
-            k_envp[j] = k_env;
-        }
-        k_envp[envc] = NULL;
-    }
+    char** k_argv = takein_argv(argv);
+    char** k_envp = takein_argv(envp);
 
     uint8_t* image = NULL;
     bool allocated = false;
     if (node->ops && node->ops->read) {
         image = kmalloc(node->size);
         allocated = true;
-        if (!image) { clac(); return -1; }
+        if (!image) return -ENOMEM;
         int read_bytes = node->ops->read(node, image, node->size, 0);
-        if (read_bytes <= 0) { kfree(image); clac(); return -1; }
+        if (read_bytes <= 0) { kfree(image); return -EIO; }
     } else {
         image = (uint8_t*)node->data;
     }
@@ -489,7 +964,6 @@ int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
         if (allocated && image) kfree(image);
         if (k_argv) { for (int j=0; k_argv[j]; j++) kfree(k_argv[j]); kfree(k_argv); }
         if (k_envp) { for (int j=0; k_envp[j]; j++) kfree(k_envp[j]); kfree(k_envp); }
-        clac();
         return r;                               // ZIPC_BLOCK parks the caller
     }
 
@@ -497,19 +971,18 @@ int sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
     if (k_argv) { for (int j=0; k_argv[j]; j++) kfree(k_argv[j]); kfree(k_argv); }
     if (k_envp) { for (int j=0; k_envp[j]; j++) kfree(k_envp[j]); kfree(k_envp); }
 
-    if (!proc) { clac(); return -1; }
+    if (!proc) return -ENOEXEC;
     if (current_process) proc->parent_pid = current_process->pid;
     add_process(proc);
-    clac();
     return (int)proc->pid;
 }
 
 long sys_brk(void* addr) {
-    if (!current_process) return -1;
+    if (!current_process) return -ESRCH;
     if (!addr) return (long)current_process->brk;
 
     uintptr_t new_brk = (uintptr_t)addr;
-    if (new_brk < current_process->brk_start) return -1;
+    if (new_brk < current_process->brk_start) return -EINVAL;
 
     if (new_brk > current_process->brk) {
         uintptr_t start = PAGE_ALIGN_UP(current_process->brk);
@@ -523,27 +996,102 @@ long sys_brk(void* addr) {
     return (long)current_process->brk;
 }
 
+#define ZNU_PROT_READ     0x1
+#define ZNU_PROT_WRITE    0x2
+#define ZNU_PROT_EXEC     0x4
+#define ZNU_MAP_SHARED    0x01
+#define ZNU_MAP_PRIVATE   0x02
+#define ZNU_MAP_FIXED     0x10
+#define ZNU_MAP_ANONYMOUS 0x20
+#define ZNU_USER_LIMIT    0x0000800000000000ULL
+
+static uintptr_t mmap_bump = 0x0000600000000000;
+
+static uint64_t znu_prot_flags(int prot) {
+    uint64_t f = PTE_PRESENT | PTE_USER;
+    if (prot & ZNU_PROT_WRITE) f |= PTE_WRITABLE;
+    if (!(prot & ZNU_PROT_EXEC) && nx_supported) f |= PTE_NX;
+    return f;
+}
+
 void* sys_mmap(void* addr, size_t len, int prot, int flags, int fd, uint64_t offset) {
-    if (!current_process) return (void*)-1;
-    
-    if (!(flags & 0x20)) { // MAP_ANONYMOUS is 0x20 on Linux
-        return (void*)-1;
+    if (!current_process || !len) return (void*)-EINVAL;
+    int kind = flags & 0x0F;
+    if (kind != ZNU_MAP_SHARED && kind != ZNU_MAP_PRIVATE) return (void*)-EINVAL;
+    if ((offset & 0xFFF) || len >= ZNU_USER_LIMIT) return (void*)-EINVAL;
+
+    if (addr && !(flags & ZNU_MAP_FIXED)) addr = NULL;
+    uintptr_t start = addr ? PAGE_ALIGN_DOWN((uintptr_t)addr) : mmap_bump;
+    uintptr_t end = PAGE_ALIGN_UP(start + len);
+    if (end <= start || end >= ZNU_USER_LIMIT) return (void*)-ENOMEM;
+
+    uint64_t flags_pte = znu_prot_flags(prot);
+    if (!(flags & ZNU_MAP_ANONYMOUS)) {
+        if (fd < 0 || fd >= MAX_FILES || !current_process->files[fd])
+            return (void*)-EBADF;
+        vfs_node_t* node = current_process->files[fd]->node;
+        if (!node || !node->ops) return (void*)-ENODEV;
+        if (node->ops->mmap) {
+            vfs_mapping_t map = {0};
+            if (node->ops->mmap(node, offset, end - start, &map) < 0)
+                return (void*)-ENODEV;
+            flags_pte |= map.pte_flags & ~(PTE_PRESENT | PTE_USER | PTE_WRITABLE);
+            if (!(prot & ZNU_PROT_WRITE)) flags_pte &= ~PTE_WRITABLE;
+            for (uintptr_t p = start; p < end; p += 4096) {
+                uintptr_t phys = map.phys + (p - start);
+                map_page(current_process->pml4, p, phys, flags_pte);
+            }
+        } else {
+            if (!node->ops->read) return (void*)-ENODEV;
+            for (uintptr_t p = start; p < end; p += 4096) {
+                void* phys = palloc_zero();
+                if (!phys) return (void*)-ENOMEM;
+                uint64_t foff = offset + (p - start);
+                if (foff < node->size) {
+                    size_t chunk = node->size - foff;
+                    if (chunk > 4096) chunk = 4096;
+                    node->ops->read(node, (void*)((uintptr_t)phys + hhdm_offset),
+                                    chunk, (size_t)foff);
+                }
+                map_page(current_process->pml4, p, (uint64_t)phys, flags_pte);
+            }
+        }
+    } else {
+        for (uintptr_t p = start; p < end; p += 4096) {
+            void* phys = palloc_zero();
+            if (!phys) return (void*)-ENOMEM;
+            map_page(current_process->pml4, p, (uint64_t)phys, flags_pte);
+        }
     }
 
-    static uintptr_t mmap_bump = 0x0000600000000000;
-    if (!addr) {
-        addr = (void*)mmap_bump;
-        mmap_bump += PAGE_ALIGN_UP(len);
-    }
+    if (!addr) mmap_bump = end;
+    return (void*)start;
+}
 
-    uintptr_t start = (uintptr_t)addr;
-    uintptr_t end = start + len;
-    for (uintptr_t p = PAGE_ALIGN_DOWN(start); p < end; p += 4096) {
-        void* phys = palloc_zero();
-        map_page(current_process->pml4, p, (uint64_t)phys, PTE_PRESENT | PTE_WRITABLE | PTE_USER);
+long sys_mprotect(void* addr, size_t len, int prot) {
+    if (!len) return 0;
+    if (!current_process || !addr) return -EINVAL;
+    uintptr_t start = PAGE_ALIGN_DOWN((uintptr_t)addr);
+    uintptr_t end = PAGE_ALIGN_UP((uintptr_t)addr + len);
+    if (end <= start || end >= ZNU_USER_LIMIT) return -ENOMEM;
+    uint64_t flags_pte = znu_prot_flags(prot);
+    for (uintptr_t p = start; p < end; p += 4096) {
+        uintptr_t phys = vmm_virt_to_phys(current_process->pml4, p);
+        if (!phys) return -ENOMEM;
+        map_page(current_process->pml4, p, phys & ~0xFFFULL, flags_pte);
     }
+    return 0;
+}
 
-    return addr;
+long sys_munmap(void* addr, size_t len) {
+    if (!len) return 0;
+    if (!current_process || !addr) return -EINVAL;
+    uintptr_t start = PAGE_ALIGN_DOWN((uintptr_t)addr);
+    uintptr_t end = PAGE_ALIGN_UP((uintptr_t)addr + len);
+    if (end <= start || end >= ZNU_USER_LIMIT) return -EINVAL;
+    for (uintptr_t p = start; p < end; p += 4096)
+        unmap_page(current_process->pml4, p);
+    return 0;
 }
 
 long sys_fork(registers_t* regs) {
@@ -565,7 +1113,6 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
     if (!current_process) return -1;
 
     // Re-entered after the elfd RPC parked us? elfd replies with a staged
-    // * proc handle; commit it over this process and jump to the new entry.
     {
         uint64_t word[4]; uint32_t rlen = 0;
         long rr = zipc_loader_result(word, NULL, 0, &rlen);
@@ -585,22 +1132,15 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
         if (rr < 0) return rr;
     }
 
-    // --- FIX 1: stac() around user memory reads ---
-    stac();
     char kpath[256];
-    size_t i;
-    for (i = 0; i < 255; i++) {
-        if (!is_user_addr((void*)&path[i], 1)) { clac(); return -1; }
-        kpath[i] = path[i];
-        if (kpath[i] == '\0') break;
-    }
-    kpath[i] = '\0';
-    clac();
+    int pr = takein_str(kpath, path, sizeof(kpath));
+    if (pr < 0) return pr;
 
     p_info("sys", "PID %d EXECVE: %s", current_process->pid, kpath);
 
     char abspath[4096];
-    vfse_resolve_path(kpath, abspath, sizeof(abspath));
+    int rp = resolve_at_path(AT_FDCWD, path, abspath, sizeof(abspath));
+    if (rp < 0) return rp;
 
     vfs_node_t* node = vfs_path_to_node(abspath);
     if (!node || node->type != VFS_FILE) {
@@ -616,50 +1156,8 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
         return -EIO;
     }
 
-    // --- FIX 2: Copy argv/envp to kernel space (same pattern as sys_spawn) ---
-    char** k_argv = NULL;
-    if (argv && is_user_addr(argv, sizeof(char*))) {
-        stac();
-        int argc = 0;
-        while (is_user_addr(&argv[argc], sizeof(char*)) && argv[argc]) argc++;
-        k_argv = kmalloc(sizeof(char*) * (argc + 1));
-        for (int j = 0; j < argc; j++) {
-            char* u_arg = argv[j];
-            char* k_arg = kmalloc(256);
-            int l;
-            for (l = 0; l < 255; l++) {
-                if (!is_user_addr(&u_arg[l], 1)) break;
-                k_arg[l] = u_arg[l];
-                if (k_arg[l] == '\0') break;
-            }
-            k_arg[l] = '\0';
-            k_argv[j] = k_arg;
-        }
-        k_argv[argc] = NULL;
-        clac();
-    }
-
-    char** k_envp = NULL;
-    if (envp && is_user_addr(envp, sizeof(char*))) {
-        stac();
-        int envc = 0;
-        while (is_user_addr(&envp[envc], sizeof(char*)) && envp[envc]) envc++;
-        k_envp = kmalloc(sizeof(char*) * (envc + 1));
-        for (int j = 0; j < envc; j++) {
-            char* u_env = envp[j];
-            char* k_env = kmalloc(256);
-            int l;
-            for (l = 0; l < 255; l++) {
-                if (!is_user_addr(&u_env[l], 1)) break;
-                k_env[l] = u_env[l];
-                if (k_env[l] == '\0') break;
-            }
-            k_env[l] = '\0';
-            k_envp[j] = k_env;
-        }
-        k_envp[envc] = NULL;
-        clac();
-    }
+    char** k_argv = takein_argv(argv);
+    char** k_envp = takein_argv(envp);
 
     // Only jell-o images are loaded in-kernel. ELF is handled by the userspace elfd.
     extern int image_is_jo(const void *data, uint64_t size);
@@ -696,66 +1194,164 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
     return 0;
 }   
 
-long sys_ioctl(int fd, unsigned long request, void* argp) {
-    if (!current_process)
-        return -1;
-
-    if (fd < 0 || fd >= MAX_FILES)
-        return -1;
-
-    vfs_file_t* file = current_process->files[fd];
-
-    if (!file || !file->node)
-        return -1;
-
-    // tty device
-    if (file->node->type == VFS_DEVICE) {
-        tty_device_t* dev =
-            (tty_device_t*)file->node->internal_data;
-
-        if (dev && dev->tty) {
-            return tty_ioctl(request, argp);
-        }
+static size_t ioctl_buf_size(unsigned long request) {
+    switch (request) {
+    case 0x5401: case 0x5402: case 0x5403: case 0x5404: return 60;
+    case 0x5413: return 8;
+    case 0x4600: case 0x4601: return 160;
+    case 0x4602: return 68;
+    case 0x4611: return 4;
+    default: break;
     }
+    unsigned dir = (unsigned)(request >> 30);
+    unsigned size = (unsigned)((request >> 16) & 0xFFFF);
+    if ((dir == 2 || dir == 3) && (request & 0xFF00) == 0x4500 && size <= 256)
+        return size;
+    return 0;
+}
 
-    return -1;
+long sys_ioctl(int fd, unsigned long request, void* argp) {
+    if (!current_process || fd < 0 || fd >= MAX_FILES) return -EBADF;
+    vfs_file_t* file = current_process->files[fd];
+    if (!file || !file->node || !file->node->ops || !file->node->ops->ioctl)
+        return -ENOTTY;
+
+    size_t sz = ioctl_buf_size(request);
+    uint8_t kbuf[256] = {0};
+    if (sz > sizeof(kbuf)) return -EINVAL;
+    if (argp && sz && takein(kbuf, argp, sz) < 0) return -EFAULT;
+
+    int r = vfs_ioctl(file->node, request, kbuf);
+    if (r >= 0 && argp && sz && ((request >> 30) & 3) == 2) {
+        if (takeout(argp, kbuf, sz) < 0) return -EFAULT;
+    }
+    return r;
 }
 
 uint64_t sys_mount(uint64_t source_ptr, uint64_t target_ptr, uint64_t fstype_ptr) {
-    disable_smap();
-    const char* source = (const char*)source_ptr;
-    const char* target = (const char*)target_ptr;
-    const char* fstype = (const char*)fstype_ptr;
+    char source[256], target[256], fstype[64];
+    if (takein_str(source, (const char*)source_ptr, sizeof(source)) < 0 ||
+        takein_str(target, (const char*)target_ptr, sizeof(target)) < 0 ||
+        takein_str(fstype, (const char*)fstype_ptr, sizeof(fstype)) < 0)
+        return -EFAULT;
 
-    if (!source || !target || !fstype) {
-        enable_smap();
-        return -EINVAL;
-    }
-
-
-    if (!vfs_mount(source, fstype, target)) {
-        enable_smap();
-        return -1; 
-    }
-    enable_smap();
-    return 0; // Success
+    return vfs_mount(source, fstype, target) ? 0 : -EINVAL;
 }
 
 long sys_getrandom(void* buf, size_t buflen, unsigned int flags) {
-    if (!buf || buflen == 0) return -1;
-    
-    if (!is_user_addr(buf, buflen)) return -1;
+    if (!buf || buflen == 0) return -EINVAL;
+    if (!user_range_ok(buf, buflen)) return -EFAULT;
+    if (buflen > UIO_BUFSZ) return -EINVAL;
 
-    // ensure_initialized();
+    uint8_t kbuf[UIO_BUFSZ];
+    secure_random_bytes(&k_drbg, kbuf, buflen);
+    return takeout(buf, kbuf, buflen) < 0 ? -EFAULT : (long)buflen;
+}
 
-    secure_random_bytes(&k_drbg, (uint8_t*)buf, buflen);
+typedef struct {
+    uint64_t handler;
+    uint64_t flags;
+    uint64_t restorer;
+    uint64_t mask;
+} k_sigaction_t;
 
-    return (long)buflen;
+long sys_rt_sigaction(int signum, const k_sigaction_t *act, k_sigaction_t *oldact, size_t sigsetsize) {
+    if (!current_process) return -ESRCH;
+    if (signum < 1 || signum >= NSIG || sigsetsize != 8) return -EINVAL;
+    if ((signum == SIGKILL || signum == SIGSTOP) && act) return -EINVAL;
+
+    if (oldact) {
+        k_sigaction_t o = {
+            .handler = current_process->signal_handlers[signum],
+            .flags = current_process->signal_flags[signum],
+            .restorer = current_process->signal_restorer[signum],
+            .mask = current_process->blocked_signals & (1ULL << signum),
+        };
+        if (takeout(oldact, &o, sizeof(o)) < 0) return -EFAULT;
+    }
+
+    if (act) {
+        k_sigaction_t a;
+        if (takein(&a, act, sizeof(a)) < 0) return -EFAULT;
+        if (a.handler != 0 && a.handler != 1 && !user_range_ok((void*)a.handler, 1)) return -EFAULT;
+        current_process->signal_handlers[signum] = a.handler;
+        current_process->signal_flags[signum] = a.flags;
+        current_process->signal_restorer[signum] = a.restorer;
+    }
+    return 0;
+}
+
+long sys_rt_sigprocmask(int how, const uint64_t *set, uint64_t *oldset, size_t sigsetsize) {
+    if (!current_process) return -ESRCH;
+    if (sigsetsize != 8) return -EINVAL;
+    if (oldset && takeout(oldset, &current_process->blocked_signals, 8) < 0) return -EFAULT;
+    if (set) {
+        uint64_t n;
+        if (takein(&n, set, 8) < 0) return -EFAULT;
+        n &= ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
+        if (how == SIG_BLOCK) current_process->blocked_signals |= n;
+        else if (how == SIG_UNBLOCK) current_process->blocked_signals &= ~n;
+        else if (how == SIG_SETMASK) current_process->blocked_signals = n;
+        else return -EINVAL;
+    }
+    return 0;
+}
+
+long sys_rt_sigpending(uint64_t *set, size_t sigsetsize) {
+    if (!current_process) return -ESRCH;
+    if (sigsetsize != 8 || !set) return -EFAULT;
+    return takeout(set, &current_process->pending_signals, 8) < 0 ? -EFAULT : 0;
+}
+
+long sys_sigaltstack(const void *ss, void *old_ss) {
+    if (!current_process) return -ESRCH;
+    if (old_ss) {
+        uint64_t buf[3] = {
+            current_process->sigaltstack_sp,
+            current_process->sigaltstack_size,
+            (uint64_t)current_process->sigaltstack_flags,
+        };
+        if (takeout(old_ss, buf, sizeof(buf)) < 0) return -EFAULT;
+    }
+    if (ss) {
+        uint64_t buf[3];
+        if (takein(buf, ss, sizeof(buf)) < 0) return -EFAULT;
+        if (buf[1] < 2048 || !user_range_ok((void*)buf[0], buf[1])) return -EINVAL;
+        current_process->sigaltstack_sp = buf[0];
+        current_process->sigaltstack_size = buf[1];
+        current_process->sigaltstack_flags = (int)buf[2];
+    }
+    return 0;
+}
+
+long sys_kill(int pid, int sig) {
+    if (!current_process) return -ESRCH;
+    if (sig < 0 || sig >= NSIG) return -EINVAL;
+
+    int sent = 0;
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        process_t *p = processes[i];
+        if (!p || p->is_kthread || p->state == TASK_ZOMBIE || p == idle_process) continue;
+        bool match = false;
+        if (pid > 0) match = (p->pid == (uint64_t)pid);
+        else if (pid == 0) match = (p->parent_pid == current_process->parent_pid);
+        else if (pid == -1) match = (p != init_process && p != current_process);
+        if (match) {
+            if (sig) kernel_signal_raise(p, sig);
+            sent++;
+        }
+    }
+    if (pid > 0 || pid == -1) {
+        if (!sent) return -ESRCH;
+    } else if (!sent) {
+        return -ESRCH;
+    }
+    return 0;
 }
 
 long sys_sigreturn(registers_t* regs) {
     if (!current_process || !current_process->inside_signal_handler) {
-        return -1;
+        return -EINVAL;
     }
 
     memcpy(regs, &current_process->saved_user_context, sizeof(registers_t));
@@ -768,15 +1364,14 @@ long sys_sigreturn(registers_t* regs) {
 long sys_arch_prctl(int code, unsigned long addr) {
     
     if (code == ARCH_SET_FS) {
-        if (!is_user_addr((void*)addr, 1)) {
-            debugerr("[sys_arch_prctl] Security alert: Address %p rejected by is_user_addr!", (void*)addr);
-            return -1;
-        }
+        uint8_t probe;
+        if (takein(&probe, (const void*)addr, 1) < 0) return -EFAULT;
 
         uint32_t low = (uint32_t)addr;
         uint32_t high = (uint32_t)(addr >> 32);
         wrmsr(MSR_FS_BASE, low, high);
-        
+        if (current_process) current_process->tls_base = (uintptr_t)addr;
+
         return 0;
     }
     
@@ -797,44 +1392,21 @@ struct zfilt_result {
 #define ZFILT_MAX_BYTECODE_SIZE (1024 * 1024) // 1 mb
 
 long sys_zfilt(const void* code_ptr, size_t len, struct zfilt_result* res_ptr) {
-    if (!code_ptr || len == 0 || len > ZFILT_MAX_BYTECODE_SIZE) {
+    if (!code_ptr || len == 0 || len > ZFILT_MAX_BYTECODE_SIZE)
         return -EINVAL;
-    }
-
-    if (!is_user_addr((void*)code_ptr, len)) {
+    if (res_ptr && !user_range_ok(res_ptr, sizeof(struct zfilt_result)))
         return -EFAULT;
-    }
-
-    if (res_ptr && !is_user_addr((void*)res_ptr, sizeof(struct zfilt_result))) {
-        return -EFAULT;
-    }
 
     uint8_t* kbuf = (uint8_t*)kmalloc(len);
-    if (!kbuf) {
-        return -ENOMEM;
-    }
-
-    stac();
-
-    memcpy(kbuf, code_ptr, len);
-
-    clac();
+    if (!kbuf) return -ENOMEM;
+    if (takein(kbuf, code_ptr, len) < 0) { kfree(kbuf); return -EFAULT; }
 
     int ret = 0;
-    // ret = execute_or_verify_bytecode(kbuf, len);
-
     if (res_ptr) {
-        struct zfilt_result kres;
-        kres.status_code = ret;
-        kres.processed_bytes = (ret == 0) ? len : 0;
-
-        stac();
-        memcpy(res_ptr, &kres, sizeof(struct zfilt_result));
-        clac();
+        struct zfilt_result kres = { .status_code = ret, .processed_bytes = (ret == 0) ? len : 0 };
+        if (takeout(res_ptr, &kres, sizeof(kres)) < 0) ret = -EFAULT;
     }
-
     kfree(kbuf);
-
     return (long)ret;
 }
 
@@ -853,18 +1425,91 @@ uint64_t syscall_handler(registers_t* regs) {
     //debugln("syscall: %d (arg1: %p)", num, (void*)regs->rdi);
 
     switch (num) {
-        case 0: // read
-            regs->rax = (uint64_t)sys_read((int)arg1, (void*)arg2, (size_t)arg3);
+        case 0: {
+            long r = sys_read((int)arg1, (void*)arg2, (size_t)arg3);
+            if (r == -EAGAIN && current_process &&
+                (int)arg1 >= 0 && (int)arg1 < MAX_FILES &&
+                current_process->files[(int)arg1] &&
+                !(current_process->files[(int)arg1]->flags & O_NONBLOCK)) {
+                current_process->wait_reason = WAIT_IPC;
+                current_process->wait_channel = current_process->files[(int)arg1]->node;
+                current_process->state = TASK_WAITING;
+                regs->rip -= 2;
+                return 1;
+            }
+            regs->rax = (uint64_t)r;
             return (uint64_t)regs;
+        }
         case 1: // write
             regs->rax = (uint64_t)sys_write((int)arg1, (const void*)arg2, (size_t)arg3);
             return (uint64_t)regs;
         case 2: // open
-            regs->rax = (uint64_t)sys_open((const char*)arg1, (int)arg2);
+            regs->rax = (uint64_t)k_open(AT_FDCWD, (const char*)arg1, (int)arg2, (uint32_t)arg3);
             return (uint64_t)regs;
         case 3: // close
             regs->rax = (uint64_t)sys_close((int)arg1);
             return (uint64_t)regs;
+        case 8: // lseek
+            regs->rax = (uint64_t)sys_lseek((int)arg1, (int64_t)arg2, (int)arg3);
+            return (uint64_t)regs;
+        case 17: // pread64
+            regs->rax = (uint64_t)sys_pread((int)arg1, (void*)arg2, (size_t)arg3, arg4);
+            return (uint64_t)regs;
+        case 18: // pwrite64
+            regs->rax = (uint64_t)sys_pwrite((int)arg1, (const void*)arg2, (size_t)arg3, arg4);
+            return (uint64_t)regs;
+        case 257: // openat
+            regs->rax = (uint64_t)sys_openat((int)arg1, (const char*)arg2, (int)arg3, (uint32_t)arg4);
+            return (uint64_t)regs;
+        case 262: { // newfstatat
+            if (!arg3 || !user_range_ok((void*)arg3, sizeof(struct stat))) {
+                regs->rax = (uint64_t)-EFAULT;
+                return (uint64_t)regs;
+            }
+            char abspath[4096];
+            int r = resolve_at_path((int)arg1, (const char*)arg2, abspath, sizeof(abspath));
+            if (r < 0) { regs->rax = (uint64_t)r; return (uint64_t)regs; }
+            if (abspath[0] == '\0' && (arg4 & AT_EMPTY_PATH)) {
+                regs->rax = (uint64_t)sys_fstat((int)arg1, (struct stat*)arg3);
+            } else {
+                vfs_node_t* node = (arg4 & AT_SYMLINK_NOFOLLOW)
+                    ? vfs_path_to_node_nofollow(abspath) : vfs_path_to_node(abspath);
+                if (!node) regs->rax = (uint64_t)-ENOENT;
+                else {
+                    struct stat kstat;
+                    fill_stat(node, &kstat);
+                    regs->rax = (uint64_t)takeout((void*)arg3, &kstat, sizeof(kstat));
+                }
+            }
+            return (uint64_t)regs;
+        }
+        case 19: { // readv
+            int fd = (int)arg1;
+            const struct iovec* iov = (const struct iovec*)arg2;
+            int iovcnt = (int)arg3;
+            long total = 0;
+            if (iovcnt <= 0 || iovcnt > 1024 || !user_range_ok(iov, sizeof(struct iovec) * iovcnt)) {
+                regs->rax = (uint64_t)-EINVAL;
+                return (uint64_t)regs;
+            }
+            for (int i = 0; i < iovcnt; i++) {
+                struct iovec kiov;
+                if (takein(&kiov, &iov[i], sizeof(kiov)) < 0) {
+                    regs->rax = total ? (uint64_t)total : (uint64_t)-EFAULT;
+                    return (uint64_t)regs;
+                }
+                if (kiov.iov_len == 0) continue;
+                long ret = sys_read(fd, kiov.iov_base, kiov.iov_len);
+                if (ret < 0) {
+                    regs->rax = total ? (uint64_t)total : (uint64_t)ret;
+                    return (uint64_t)regs;
+                }
+                total += ret;
+                if ((size_t)ret < kiov.iov_len) break;
+            }
+            regs->rax = (uint64_t)total;
+            return (uint64_t)regs;
+        }
         case 4: // stat
             regs->rax = (uint64_t)sys_stat((const char*)arg1, (struct stat*)arg2);
             return (uint64_t)regs;
@@ -872,10 +1517,10 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)sys_fstat((int)arg1, (struct stat*)arg2);
             return (uint64_t)regs;
         case 6: // lstat
-            regs->rax = (uint64_t)sys_stat((const char*)arg1, (struct stat*)arg2);
+            regs->rax = (uint64_t)sys_lstat((const char*)arg1, (struct stat*)arg2);
             return (uint64_t)regs;
         case 9: // mmap
-            regs->rax = (uint64_t)sys_mmap((void*)arg1, (size_t)arg2, (int)arg3, (int)arg4, (int)arg5, 0);
+            regs->rax = (uint64_t)sys_mmap((void*)arg1, (size_t)arg2, (int)arg3, (int)arg4, (int)arg5, arg6);
             return (uint64_t)regs;
         case 12: // brk
             regs->rax = (uint64_t)sys_brk((void*)arg1);
@@ -889,22 +1534,11 @@ uint64_t syscall_handler(registers_t* regs) {
 	case 158: // arch_prctl
             regs->rax = (uint64_t)sys_arch_prctl((int)arg1, (unsigned long)arg2);
             return (uint64_t)regs;
-	case 205: // set_thread_area
-            if (!is_user_addr((void*)arg1, 1)) {
-                 regs->rax = (uint64_t)-1;
-            } else {
-                 uint32_t low = (uint32_t)arg1;
-                 uint32_t high = (uint32_t)(arg1 >> 32);
-                 wrmsr(MSR_FS_BASE, low, high);
-                 regs->rax = 0; // Return SUCCESS (0) to musl
-            }
+	case 205:
+            regs->rax = (uint64_t)sys_arch_prctl(ARCH_SET_FS, arg1);
             return (uint64_t)regs;
 	case 218: // sys_set_tid_address
-            if (is_user_addr((void*)arg1, sizeof(int))) {
-               // Optional: current_process->set_child_tid = (int *)arg1;
-            }
-
-            regs->rax = (uint64_t)current_process->pid;
+            regs->rax = current_process ? (uint64_t)current_process->pid : 0;
 	    return (uint64_t)regs;
 	case 20: {
             int fd = (int)arg1;
@@ -912,24 +1546,30 @@ uint64_t syscall_handler(registers_t* regs) {
             int iovcnt = (int)arg3;
 
             long total_written = 0;
-            if (iov && is_user_addr((void*)iov, sizeof(struct iovec) * iovcnt)) {
-                for (int i = 0; i < iovcnt; i++) {
-                    if (iov[i].iov_len == 0) continue;
-                    
-                    long ret = sys_write(fd, iov[i].iov_base, iov[i].iov_len);
-                    if (ret < 0) {
-                        regs->rax = (total_written > 0) ? (uint64_t)total_written : (uint64_t)-1;
-                        return (uint64_t)regs;
-                    }
-                    total_written += ret;
-                }
-                regs->rax = (uint64_t)total_written;
-            } else {
-                regs->rax = (uint64_t)-1;
+            if (iovcnt <= 0 || iovcnt > 1024 || !user_range_ok(iov, sizeof(struct iovec) * iovcnt)) {
+                regs->rax = (uint64_t)-EINVAL;
+                return (uint64_t)regs;
             }
+            for (int i = 0; i < iovcnt; i++) {
+                struct iovec kiov;
+                if (takein(&kiov, &iov[i], sizeof(kiov)) < 0) {
+                    regs->rax = total_written ? (uint64_t)total_written : (uint64_t)-EFAULT;
+                    return (uint64_t)regs;
+                }
+                if (kiov.iov_len == 0) continue;
+                long ret = sys_write(fd, kiov.iov_base, kiov.iov_len);
+                if (ret < 0) {
+                    regs->rax = total_written ? (uint64_t)total_written : (uint64_t)ret;
+                    return (uint64_t)regs;
+                }
+                total_written += ret;
+                if ((size_t)ret < kiov.iov_len) break;
+            }
+            regs->rax = (uint64_t)total_written;
             return (uint64_t)regs;
 	}
         case 57: // fork
+        case 58: // vfork
             regs->rax = (uint64_t)sys_fork(regs);
             return (uint64_t)regs;
         case 59: { // execve
@@ -944,6 +1584,105 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)r;
             return (uint64_t)regs;
         }
+        case 21: // access
+            regs->rax = (uint64_t)k_faccessat(AT_FDCWD, (const char*)arg1, (int)arg2, 0);
+            return (uint64_t)regs;
+        case 76: { // truncate
+            char abspath[4096];
+            int r = resolve_at_path(AT_FDCWD, (const char*)arg1, abspath, sizeof(abspath));
+            if (r < 0) { regs->rax = (uint64_t)r; return (uint64_t)regs; }
+            vfs_node_t* node = vfs_path_to_node(abspath);
+            if (!node) { regs->rax = (uint64_t)-ENOENT; return (uint64_t)regs; }
+            if (node->type != VFS_FILE) { regs->rax = (uint64_t)-EINVAL; return (uint64_t)regs; }
+            if (arg2 > node->size) {
+                void* nb = krealloc((void*)node->data, arg2);
+                if (!nb) { regs->rax = (uint64_t)-ENOMEM; return (uint64_t)regs; }
+                memset((uint8_t*)nb + node->size, 0, arg2 - node->size);
+                node->data = (uintptr_t)nb;
+            }
+            node->size = arg2;
+            regs->rax = 0;
+            return (uint64_t)regs;
+        }
+        case 77: // ftruncate
+            regs->rax = (uint64_t)k_ftruncate((int)arg1, arg2);
+            return (uint64_t)regs;
+        case 83: // mkdir
+            regs->rax = (uint64_t)k_mkdirat(AT_FDCWD, (const char*)arg1, (uint32_t)arg2);
+            return (uint64_t)regs;
+        case 84: // rmdir
+            regs->rax = (uint64_t)k_unlinkat(AT_FDCWD, (const char*)arg1, AT_REMOVEDIR);
+            return (uint64_t)regs;
+        case 85: // creat
+            regs->rax = (uint64_t)k_open(AT_FDCWD, (const char*)arg1, O_CREAT | O_TRUNC | O_WRONLY, (uint32_t)arg2);
+            return (uint64_t)regs;
+        case 87: // unlink
+            regs->rax = (uint64_t)k_unlinkat(AT_FDCWD, (const char*)arg1, 0);
+            return (uint64_t)regs;
+        case 88: // symlink
+            regs->rax = (uint64_t)k_symlinkat((const char*)arg1, AT_FDCWD, (const char*)arg2);
+            return (uint64_t)regs;
+        case 89: // readlink
+            regs->rax = (uint64_t)k_readlinkat(AT_FDCWD, (const char*)arg1, (char*)arg2, (size_t)arg3);
+            return (uint64_t)regs;
+        case 90: // rename
+            regs->rax = (uint64_t)k_renameat(AT_FDCWD, (const char*)arg1, AT_FDCWD, (const char*)arg2);
+            return (uint64_t)regs;
+        case 91: // chmod
+            regs->rax = (uint64_t)k_fchmodat(AT_FDCWD, (const char*)arg1, (uint32_t)arg2, 0);
+            return (uint64_t)regs;
+        case 92: { // fchmod
+            if (!current_process || (int)arg1 < 0 || (int)arg1 >= MAX_FILES ||
+                !current_process->files[(int)arg1] || !current_process->files[(int)arg1]->node) {
+                regs->rax = (uint64_t)-EBADF;
+            } else {
+                current_process->files[(int)arg1]->node->mode = (int)(arg2 & 0777);
+                regs->rax = 0;
+            }
+            return (uint64_t)regs;
+        }
+        case 93: case 94: case 95: // fchown, lchown, chown
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 133: case 259: // mknod, mknodat
+            regs->rax = (uint64_t)-EPERM;
+            return (uint64_t)regs;
+        case 166: { // umask
+            uint32_t old = current_process ? current_process->umask : 022;
+            if (current_process) current_process->umask = (uint32_t)arg1 & 0777;
+            regs->rax = old;
+            return (uint64_t)regs;
+        }
+        case 258: // mkdirat
+            regs->rax = (uint64_t)k_mkdirat((int)arg1, (const char*)arg2, (uint32_t)arg3);
+            return (uint64_t)regs;
+        case 260: // fchownat
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 261: case 280: // futimesat, utimensat
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 263: // unlinkat
+            regs->rax = (uint64_t)k_unlinkat((int)arg1, (const char*)arg2, (int)arg3);
+            return (uint64_t)regs;
+        case 264: case 276: // renameat, renameat2
+            regs->rax = (uint64_t)k_renameat((int)arg1, (const char*)arg2, (int)arg3, (const char*)arg4);
+            return (uint64_t)regs;
+        case 265: case 86: // linkat, link
+            regs->rax = (uint64_t)-EPERM;
+            return (uint64_t)regs;
+        case 266: // symlinkat
+            regs->rax = (uint64_t)k_symlinkat((const char*)arg1, (int)arg2, (const char*)arg3);
+            return (uint64_t)regs;
+        case 267: // readlinkat
+            regs->rax = (uint64_t)k_readlinkat((int)arg1, (const char*)arg2, (char*)arg3, (size_t)arg4);
+            return (uint64_t)regs;
+        case 268: // fchmodat
+            regs->rax = (uint64_t)k_fchmodat((int)arg1, (const char*)arg2, (uint32_t)arg3, (int)arg4);
+            return (uint64_t)regs;
+        case 269: // faccessat
+            regs->rax = (uint64_t)k_faccessat((int)arg1, (const char*)arg2, (int)arg3, (int)arg4);
+            return (uint64_t)regs;
         case 217: // getdents64
             regs->rax = (uint64_t)sys_getdents((int)arg1, (void*)arg2, (size_t)arg3);
             return (uint64_t)regs;
@@ -956,6 +1695,13 @@ uint64_t syscall_handler(registers_t* regs) {
         case 318: // getrandom
             regs->rax = (uint64_t)sys_getrandom((void*)arg1, (size_t)arg2, (unsigned int)arg3);
             return (uint64_t)regs;
+        case 7: // poll
+            regs->rax = (uint64_t)k_poll((struct pollfd*)arg1, (unsigned long)arg2, (int)arg3);
+            return (uint64_t)regs;
+        case 271: // ppoll
+            regs->rax = (uint64_t)k_poll((struct pollfd*)arg1, (unsigned long)arg2,
+                                         arg3 ? (int)((const int64_t*)arg3)[0] * 1000 + ((const int64_t*)arg3)[1] / 1000000 : -1);
+            return (uint64_t)regs;
         case 39: // getpid
             if (current_process) {
                 regs->rax = current_process->pid;
@@ -963,6 +1709,29 @@ uint64_t syscall_handler(registers_t* regs) {
                 regs->rax = 0;
             }
             return (uint64_t)regs;
+        case 110: // getppid
+            regs->rax = current_process ? current_process->parent_pid : 0;
+            return (uint64_t)regs;
+        case 109: // setpgid
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 121: // getpgid
+            regs->rax = current_process ? current_process->pid : 0;
+            return (uint64_t)regs;
+        case 96: { // gettimeofday
+            int64_t ns = (int64_t)timekeeper_timefromboot();
+            int64_t tv[2] = { ns / 1000000000LL, (ns % 1000000000LL) / 1000 };
+            if (arg1 && takeout((void*)arg1, tv, sizeof(tv)) < 0) {
+                regs->rax = (uint64_t)-EFAULT;
+                return (uint64_t)regs;
+            }
+            if (arg2) {
+                int64_t tz[2] = {0, 0};
+                takeout((void*)arg2, tz, sizeof(tz));
+            }
+            regs->rax = 0;
+            return (uint64_t)regs;
+        }
 
 	case 231: // sys_exit_group
 	    if (current_process) {
@@ -971,27 +1740,54 @@ uint64_t syscall_handler(registers_t* regs) {
 	    }
 	    return (uint64_t)regs;
 
-	case 22: // pipe
-	    regs->rax = vfse_pipe((int*)arg1);
+	case 22: {
+            int fds[2];
+            int r = k_pipe(fds, 0);
+            if (r >= 0 && takeout((int*)arg1, fds, sizeof(fds)) < 0) r = -EFAULT;
+            regs->rax = r;
 	    return (uint64_t)regs;
+	}
+	case 293: { // pipe2
+            int fds[2];
+            int r = k_pipe(fds, (int)arg2);
+            if (r >= 0 && takeout((int*)arg1, fds, sizeof(fds)) < 0) r = -EFAULT;
+            regs->rax = r;
+	    return (uint64_t)regs;
+	}
 	case 32: // dup
-	    regs->rax = vfse_dup((int)arg1);
+	    regs->rax = k_dup((int)arg1);
 	    return (uint64_t)regs;
 	case 33: // dup2
-	    regs->rax = vfse_dup2((int)arg1, (int)arg2);
+	    regs->rax = k_dup2((int)arg1, (int)arg2, 0);
+	    return (uint64_t)regs;
+	case 292: // dup3
+	    regs->rax = k_dup2((int)arg1, (int)arg2, (int)arg3 & O_CLOEXEC);
 	    return (uint64_t)regs;
 	case 72: // fcntl
-	    regs->rax = vfse_fcntl((int)arg1, (int)arg2, (long)arg3);
+	    regs->rax = (uint64_t)sys_fcntl((int)arg1, (int)arg2, (long)arg3);
 	    return (uint64_t)regs;
-	case 80: // chdir 
-	    regs->rax = vfse_chdir((const char*)arg1);
+	case 80: { // chdir
+            char abspath[4096];
+            int r = resolve_at_path(AT_FDCWD, (const char*)arg1, abspath, sizeof(abspath));
+            if (r < 0) { regs->rax = (uint64_t)r; return (uint64_t)regs; }
+            vfs_node_t* node = vfs_path_to_node(abspath);
+            if (!node) { regs->rax = (uint64_t)-ENOENT; return (uint64_t)regs; }
+            if (node->type != VFS_DIRECTORY) { regs->rax = (uint64_t)-ENOTDIR; return (uint64_t)regs; }
+            if (current_process) strncpy(current_process->cwd, abspath, sizeof(current_process->cwd) - 1);
+            regs->rax = 0;
 	    return (uint64_t)regs;
-	case 79: // getcwd
-	    regs->rax = (uint64_t)vfse_getcwd((char*)arg1, (size_t)arg2);
+	}
+	case 79: { // getcwd
+            if (!arg1 || !arg2) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+            const char* cwd = proc_cwd();
+            size_t len = strlen(cwd) + 1;
+            if (len > arg2) { regs->rax = (uint64_t)-ERANGE; return (uint64_t)regs; }
+            regs->rax = takeout((char*)arg1, cwd, len) < 0 ? (uint64_t)-EFAULT : arg1;
 	    return (uint64_t)regs;
+	}
 
 	case 14: // rt_sigprocmask
-	    regs->rax = 0;
+	    regs->rax = (uint64_t)sys_rt_sigprocmask((int)arg1, (const uint64_t*)arg2, (uint64_t*)arg3, (size_t)arg4);
 	    return (uint64_t)regs;
 
         case 112: // setsid
@@ -999,11 +1795,65 @@ uint64_t syscall_handler(registers_t* regs) {
 	    return (uint64_t)regs;
 
 	case 13: // rt_sigaction
-	    regs->rax = 0;
+	    regs->rax = (uint64_t)sys_rt_sigaction((int)arg1, (const void*)arg2, (void*)arg3, (size_t)arg4);
+	    return (uint64_t)regs;
+	case 127:
+	    regs->rax = (uint64_t)sys_rt_sigpending((uint64_t*)arg1, (size_t)arg2);
+	    return (uint64_t)regs;
+	case 62:
+	    regs->rax = (uint64_t)sys_kill((int)arg1, (int)arg2);
+	    return (uint64_t)regs;
+	case 200:
+	    if ((int)arg1 <= 0) regs->rax = (uint64_t)-EINVAL;
+	    else regs->rax = (uint64_t)sys_kill((int)arg1, (int)arg2);
+	    return (uint64_t)regs;
+	case 234:
+	    if ((int)arg2 <= 0) regs->rax = (uint64_t)-EINVAL;
+	    else regs->rax = (uint64_t)sys_kill((int)arg2, (int)arg3);
+	    return (uint64_t)regs;
+	case 131:
+	    regs->rax = (uint64_t)sys_sigaltstack((const void*)arg1, (void*)arg2);
 	    return (uint64_t)regs;
 
 	case 10: // mprotect
+	    regs->rax = (uint64_t)sys_mprotect((void*)arg1, (size_t)arg2, (int)arg3);
+	    return (uint64_t)regs;
+
+	case 11:
+	    regs->rax = (uint64_t)sys_munmap((void*)arg1, (size_t)arg2);
+	    return (uint64_t)regs;
+
+	case 63: { // uname
+            char uts[390];
+            memset(uts, 0, sizeof(uts));
+            strcpy(uts + 0*65, "Linux");
+            strcpy(uts + 1*65, "znu");
+            strcpy(uts + 2*65, "5.0.0");
+            strcpy(uts + 3*65, "#1 znu");
+            strcpy(uts + 4*65, "x86_64");
+            strcpy(uts + 5*65, "(none)");
+            regs->rax = takeout((void*)arg1, uts, sizeof(uts)) < 0 ? (uint64_t)-EFAULT : 0;
+            return (uint64_t)regs;
+        }
+	case 228: { // clock_gettime
+            int64_t ns = (int64_t)timekeeper_timefromboot();
+            int64_t tv[2] = { ns / 1000000000LL, ns % 1000000000LL };
+            regs->rax = takeout((void*)arg2, tv, sizeof(tv)) < 0 ? (uint64_t)-EFAULT : 0;
+            return (uint64_t)regs;
+        }
+	case 102: case 104: case 107: case 108: // getuid/euid/gid/egid
 	    regs->rax = 0;
+	    return (uint64_t)regs;
+	case 186: // gettid
+	    regs->rax = current_process ? current_process->pid : 0;
+	    return (uint64_t)regs;
+	case 28: // madvise
+	case 273: // set_robust_list
+	case 324: // membarrier
+	    regs->rax = 0;
+	    return (uint64_t)regs;
+	case 334: // rseq
+	    regs->rax = (uint64_t)-ENOSYS;
 	    return (uint64_t)regs;
 
 	case 35: { // nanosleep
@@ -1020,17 +1870,14 @@ uint64_t syscall_handler(registers_t* regs) {
 	    }
 
 	    struct timespec req;
-	    if (!arg1 || !is_user_addr((void*)arg1, sizeof(req))) {
+	    if (takein(&req, (void*)arg1, sizeof(req)) < 0) {
 	        regs->rax = (uint64_t)-EFAULT;
 	        return (uint64_t)regs;
 	    }
-	    stac();
-	    memcpy(&req, (void*)arg1, sizeof(req));
-	    if (arg2 && is_user_addr((void*)arg2, sizeof(req))) {
+	    if (arg2) {
 	        struct timespec rem = {0, 0};
-	        memcpy((void*)arg2, &rem, sizeof(rem));
+	        takeout((void*)arg2, &rem, sizeof(rem));
 	    }
-	    clac();
 	    if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000L) {
 	        regs->rax = (uint64_t)-EINVAL;
 	        return (uint64_t)regs;
@@ -1056,10 +1903,6 @@ uint64_t syscall_handler(registers_t* regs) {
 	    regs->rax = 0;
 	    return (uint64_t)regs;
 
-	case 21: // access
-	    regs->rax = 0;
-	    return (uint64_t)regs;
-
         case 60: // exit
             if (current_process) {
                 extern registers_t* do_exit(int code);
@@ -1067,17 +1910,18 @@ uint64_t syscall_handler(registers_t* regs) {
             }
             return (uint64_t)regs;
 
-        case 61: // wait
+        case 61: // wait4
             if (current_process) {
-                extern int do_wait(int pid, int* status, bool* should_block);
+                extern int do_wait(int pid, int* status, int options, bool* should_block);
                 bool should_block = false;
-                
-                int result = do_wait((int)arg1, (int*)arg2, &should_block);
+
+                int result = do_wait((int)arg1, (int*)arg2, (int)arg3, &should_block);
                 
                 if (should_block) {
+                    regs->rip -= 2;
                     return 1;
                 }
-                
+
                 regs->rax = (uint64_t)result;
             }
             return (uint64_t)regs;
@@ -1102,7 +1946,6 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
 	}
 
-	// proc_*: userspace loader/process-construction syscalls (elfd)
 	case ZNU_SYS_proc_new: {  // proc_new() -> handle
 	    extern long sys_proc_new(void);
 	    regs->rax = (uint64_t)sys_proc_new();
@@ -1158,7 +2001,7 @@ uint64_t syscall_handler(registers_t* regs) {
 			if (total < sizeof(list) / sizeof(list[0])) list[total++] = p;
 		}
 		if (maxn > total) maxn = total;
-		if (maxn && (!ubuf || !is_user_addr(ubuf, maxn * sizeof(znu_procinfo_t)))) {
+		if (maxn && (!ubuf || !user_range_ok(ubuf, maxn * sizeof(znu_procinfo_t)))) {
 			regs->rax = (uint64_t)-EFAULT;
 			return (uint64_t)regs;
 		}
@@ -1171,9 +2014,7 @@ uint64_t syscall_handler(registers_t* regs) {
 			info.state = (int32_t)p->state;
 			info.flags = p->is_kthread ? ZNU_PROC_F_KTHREAD : 0;
 			strncpy(info.name, p->name[0] ? p->name : "unknown", sizeof(info.name)-1);
-			stac();
-			memcpy(&ubuf[out], &info, sizeof(info));
-			clac();
+			takeout(&ubuf[out], &info, sizeof(info));
 		}
 		regs->rax = maxn;
 		return (uint64_t)regs;
