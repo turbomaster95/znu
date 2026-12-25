@@ -1,0 +1,4 @@
+(zinit
+  (service (name "elfd")  (exec "/bin/elfd")  (args "-i") (critical "true"))
+  (service (name "helpd") (exec "/bin/helpd") (args "-i") (critical "true"))
+)
