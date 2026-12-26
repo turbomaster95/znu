@@ -72,8 +72,7 @@ THIRD-PARTY SUBMODULES AND ATTRIBUTIONS
    License: MIT License
    Location: [include/elf.h]
    
-   (Refer to the LICENSE file in the submodule directory for the full 
-   disclaimer and conditions.)
+   (Refer to scripts/LICENSE.mit for the full permission notice)
 
 --------------------------------------------------------------------------------
 
@@ -102,3 +101,10 @@ THIRD-PARTY SUBMODULES AND ATTRIBUTIONS
    Portions Copyright (c) 2026 Deva Midhun.
    License: BSD 2-Clause
    Location: [bsd]
+
+--------------------------------------------------------------------------------
+
+10. ZSTD Single-File Decompressor
+    Copyright (c) Meta Platforms, Inc. and affiliates.
+    License: BSD 3-Clause (along with GPL Version 2)
+    Location: [lib/libc/fs/zstddeclib.c]

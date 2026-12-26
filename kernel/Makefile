@@ -4,7 +4,7 @@ ifeq ($(ARCH),x86)
 KBUILD_CFLAGS += -mno-red-zone
 endif
 
-KBUILD_CPPFLAGS += -I$(srctree)/include -I$(srctree)/lib/libc/include -I$(srctree)/arch/$(ARCH)/include -I$(srctree)/lib/uacpi/include/ -I$(srctree)/drivers/include -I$(srctree)/drivers/external/include -I$(srctree)/drivers/external/tendril/include
+KBUILD_CPPFLAGS += -I$(srctree)/include -I$(srctree)/lib/libc/include -I$(srctree)/arch/$(ARCH)/include -I$(srctree)/lib/uacpi/include/ -I$(srctree)/drivers/include -I$(srctree)/drivers/external/include -I$(srctree)/drivers/external/tendril/include -I$(srctree)/kernel/net
 KBUILD_CPPFLAGS += -DUACPI_OVERRIDE_LIBC -DUACPI_NATIVE_ALLOC_ZEROED -DUACPI_FORMATTED_LOGGING
 
 KBUILD_LDFLAGS := -T $(LINKER_SCRIPT) -z max-page-size=0x1000
@@ -23,7 +23,7 @@ obj-y += dispatcher.o
 obj-y += nifties.o
 obj-y += kthread.o
 obj-y += metadata.o
-obj-y += lz4.o
+obj-y += initrd/
 obj-y += cmdline.o
 obj-y += serial.o
 obj-y += image.o
@@ -50,6 +50,7 @@ obj-y += sysctl.o
 
 # Folders
 obj-y += vfs/
+obj-y += net/
 obj-$(CONFIG_ZFILTER) += filters/
 
 # DevKit

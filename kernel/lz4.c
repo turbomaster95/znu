@@ -1,7 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-static uint8_t* lz4_decompress_block(const uint8_t* source, uint8_t* dest, size_t isize) {
+static uint8_t* lz4_decompress_block(const uint8_t* source, uint8_t* dest, size_t isize, uint8_t* oend) {
     const uint8_t* ip = source;
     const uint8_t* const iend = ip + isize;
     uint8_t* op = dest;
@@ -15,6 +15,7 @@ static uint8_t* lz4_decompress_block(const uint8_t* source, uint8_t* dest, size_
             do { s = *ip++; lit_len += s; } while (s == 255);
         }
 
+        if (op + lit_len > oend) return NULL;
         for (size_t i = 0; i < lit_len; i++) *op++ = *ip++;
 
         if (ip >= iend) break;
@@ -29,6 +30,7 @@ static uint8_t* lz4_decompress_block(const uint8_t* source, uint8_t* dest, size_
         }
         mat_len += 4;
 
+        if (op + mat_len > oend) return NULL;
         uint8_t* ref = op - offset;
         for (size_t i = 0; i < mat_len; i++) *op++ = *ref++;
     }
@@ -55,11 +57,11 @@ int lz4_unframe(const uint8_t* source, uint8_t* dest, size_t input_size, size_t 
             uint32_t block_size = ip[0] | (ip[1] << 8) | (ip[2] << 16) | (ip[3] << 24);
             ip += 4;
             if (block_size == 0) break; 
-            if (ip + block_size > iend) return -3;
+            if (ip + block_size > iend) break; /* trailing bytes / end-mark */
             
-            op = lz4_decompress_block(ip, op, block_size);
+            op = lz4_decompress_block(ip, op, block_size, oend);
+            if (!op) return -4;
             ip += block_size;
-            if (op > oend) return -4;
         }
         return (int)(op - dest);
     }
@@ -87,11 +89,11 @@ int lz4_unframe(const uint8_t* source, uint8_t* dest, size_t input_size, size_t 
             if (ip + real_size > iend || op + real_size > oend) return -2;
             for(uint32_t i=0; i < real_size; i++) *op++ = *ip++;
         } else {
-            if (ip + block_size > iend) return -3;
+            if (ip + block_size > iend) break; /* trailing bytes / end-mark */
             // Decompress this block
-            op = lz4_decompress_block(ip, op, block_size);
+            op = lz4_decompress_block(ip, op, block_size, oend);
+            if (!op) return -4;
             ip += block_size;
-            if (op > oend) return -4;
         }
         
         if (flg & (1 << 4)) ip += 4;

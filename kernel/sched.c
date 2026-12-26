@@ -9,6 +9,7 @@
 #include <gdt.h>
 #include <znu/uaccess.h>
 #include <errno.h>
+#include <socket.h>
 
 extern void force_context_restore(registers_t* regs) NORETURN;
 extern uint64_t next_pid;
@@ -190,8 +191,23 @@ static void process_close_files(process_t* proc) {
         if (!proc->files[i])
             continue;
 
+        struct socket* sock = proc->files[i]->socket;
+        if (sock) {
+            if (sock->peer) {
+                spinlock_acquire(&sock->peer->lock);
+                sock->peer->peer = NULL;
+                spinlock_release(&sock->peer->lock);
+            }
+            sock_release(sock);
+        }
+
         kfree(proc->files[i]);
         proc->files[i] = NULL;
+
+        if (epoll_ctxs[i]) {
+            kfree(epoll_ctxs[i]);
+            epoll_ctxs[i] = NULL;
+        }
     }
 }
 

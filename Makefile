@@ -218,6 +218,8 @@ AWK		= awk
 PERL		= perl
 NASM		= nasm
 LZ4		= lz4
+ZSTD		= zstd
+PV		= pv
 XORRISO		= xorriso
 MCOPY		= mcopy
 MFORMAT		= mformat
@@ -489,8 +491,13 @@ quiet_cmd_build_limine = LIMINE  scripts/limine
 quiet_cmd_zinit = ZCFC    zinit config -> sysroot/etc/zinit.ccb
       cmd_zinit = mkdir -p $(srctree)/configs/sysroot/etc && if [ ! -x $(srctree)/scripts/basic/zcfc/zcfc ]; then cc -std=c17 -I$(srctree)/include -I$(srctree)/scripts/basic/zcfc/vendor/tomlc17/src -o $(srctree)/scripts/basic/zcfc/zcfc $(srctree)/scripts/basic/zcfc/main.c $(srctree)/lib/csexp.c $(srctree)/scripts/basic/zcfc/vendor/tomlc17/src/tomlc17.c -lm; fi && if [ -f $(srctree)/configs/zinit.rtm ]; then $(srctree)/scripts/basic/zcfc/zcfc build $(srctree)/configs/zinit.rtm -o $(srctree)/configs/sysroot/etc/zinit.ccb; elif [ -f $(srctree)/configs/zinit.toml ]; then $(srctree)/scripts/basic/zcfc/zcfc build $(srctree)/configs/zinit.toml -o $(srctree)/configs/sysroot/etc/zinit.ccb; fi
 
+sysroot_bytes := $(shell du -sb $(srctree)/configs/sysroot 2>/dev/null | awk '{print $$1}')
+
 quiet_cmd_cpio_lz4 = MKCPIO  initramfs.cpio (lz4)
-      cmd_cpio_lz4 = (cd $(srctree)/configs/sysroot && find . -mindepth 1 -not -path '*/.*' | $(CPIO) --quiet -o -H newc | $(LZ4) -12) > $(srctree)/configs/iso_root/boot/initramfs.cpio
+      cmd_cpio_lz4 = (cd $(srctree)/configs/sysroot && find . -mindepth 1 -not -path '*/.*' | $(CPIO) --quiet -o -H newc | $(PV) -f -s $(sysroot_bytes) | $(LZ4) -9) > $(srctree)/configs/iso_root/boot/initramfs.cpio
+
+quiet_cmd_cpio_zstd = MKCPIO  initramfs.cpio (zstd)
+      cmd_cpio_zstd = (cd $(srctree)/configs/sysroot && find . -mindepth 1 -not -path '*/.*' | $(CPIO) --quiet -o -H newc | $(PV) -f -s $(sysroot_bytes) | $(ZSTD) -12) > $(srctree)/configs/iso_root/boot/initramfs.cpio
 
 ISO_OUTPUTS :=
 
@@ -508,6 +515,12 @@ EMPTY :=
 SPACE := $(EMPTY) $(EMPTY)
 COMMA := ,$(SPACE)
 ISO_STR := $(subst $(SPACE),$(COMMA),$(strip $(ISO_OUTPUTS)))
+
+ifeq ($(CONFIG_INITRAMFS_COMPRESS_ZSTD),y)
+CPIO_CMD := cpio_zstd
+else
+CPIO_CMD := cpio_lz4
+endif
 
 quiet_cmd_mkiso = MKISO   $(STARGET) -> $(ISO_STR)
       cmd_mkiso = CONFIG_ISO_MULTI=$(CONFIG_ISO_MULTI) \
@@ -528,7 +541,7 @@ $(TARGET): $(TARGET).a FORCE
 ifeq ($(CONFIG_GENERATE_ISO),y)
 	$(call if_changed,build_limine)
 	$(call if_changed,zinit)
-	$(call if_changed,cpio_lz4)
+	$(call if_changed,$(CPIO_CMD))
 	$(call if_changed,mkiso)
 endif
 ifeq ($(CONFIG_MAKE_UKI),y)

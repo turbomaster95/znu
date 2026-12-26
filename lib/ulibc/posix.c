@@ -412,7 +412,7 @@ int gettimeofday(struct timeval *tv, struct timezone *tz) {
 }
 
 int wait4(pid_t pid, int *status, int options, struct rusage *usage) {
-    return (int)syscall2(61, (uint64_t)pid, (uint64_t)status);
+    return (int)syscall3(61, (uint64_t)pid, (uint64_t)status, (uint64_t)options);
 }
 
 pid_t wait(int *status) {
@@ -741,6 +741,18 @@ int mount(const char *source, const char *target, const char *fstype) {
         return -1;
     }
     
+    return 0;
+}
+
+int unlink(const char *pathname) {
+    long ret = (long)syscall2(87, (uint64_t)pathname, 0);
+    if (ret < 0) return -1;
+    return 0;
+}
+
+int link(const char *oldpath, const char *newpath) {
+    long ret = (long)syscall2(86, (uint64_t)oldpath, (uint64_t)newpath);
+    if (ret < 0) return -1;
     return 0;
 }
 

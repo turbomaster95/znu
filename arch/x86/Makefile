@@ -1,4 +1,4 @@
-KBUILD_CPPFLAGS += -I$(srctree)/arch/x86/include
+KBUILD_CPPFLAGS += -I$(srctree)/arch/x86/include -I$(srctree)/kernel/net
 KBUILD_CFLAGS += -mno-red-zone
 
 obj-y += start.o

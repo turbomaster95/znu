@@ -115,7 +115,7 @@ static inline int sys_spawn(const char* path, char** argv, char** envp) {
 
 static inline int sys_wait(int pid, int* status) {
     int ret;
-    __asm__ volatile ("syscall" : "=a"(ret) : "a"(61), "D"(pid), "S"(status) : "rcx", "r11", "memory");
+    __asm__ volatile ("syscall" : "=a"(ret) : "a"(61), "D"(pid), "S"(status), "d"(0) : "rcx", "r11", "memory");
     return ret;
 }
 

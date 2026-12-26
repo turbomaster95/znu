@@ -420,6 +420,25 @@ int vfs_unlink_node(vfs_node_t* parent, const char* name, bool dir) {
     return 0;
 }
 
+int vfs_link_node(vfs_node_t* parent, const char* name, vfs_node_t* target) {
+    if (!parent || parent->type != VFS_DIRECTORY || !name || !name[0] || !target) return -EINVAL;
+    if (vfs_find_child(parent, name)) return -EEXIST;
+
+    vfs_node_t* link = vfs_create_node(name, target->type);
+    if (!link) return -ENOMEM;
+
+    link->data = target->data;
+    link->size = target->size;
+    link->ops = target->ops;
+    link->mode = target->mode;
+    link->uid = target->uid;
+    link->gid = target->gid;
+    link->parent = parent;
+
+    vfs_add_child(parent, link);
+    return 0;
+}
+
 int vfs_rename_node(vfs_node_t* op, const char* on, vfs_node_t* np, const char* nn) {
     if (!op || !np || !on || !nn || !on[0] || !nn[0]) return -EINVAL;
     if (op->type != VFS_DIRECTORY || np->type != VFS_DIRECTORY) return -ENOTDIR;

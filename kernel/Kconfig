@@ -11,3 +11,33 @@ config KTEST
 	help
 	  Enable the KRT Framework, which runs tests on the features which are most likely to fail on runtime.
 	  For example, it runs tests on the timings, networking, etc.
+
+choice
+	bool "Kernel initramfs decompression algorithm"
+	default KERNEL_DECOMPRESS_ZSTD
+	help
+	  Select the decompression algorithm used by the kernel to
+	  decompress the initramfs at boot time.
+
+config KERNEL_DECOMPRESS_LZ4
+	bool "LZ4"
+
+config KERNEL_DECOMPRESS_ZSTD
+	bool "Zstandard (zstd)"
+
+endchoice
+
+choice
+	bool "Initramfs compression algorithm"
+	default INITRAMFS_COMPRESS_ZSTD
+	help
+	  Select the compression algorithm used to generate the
+	  initramfs image. Must match the kernel decompressor.
+
+config INITRAMFS_COMPRESS_LZ4
+	bool "LZ4"
+
+config INITRAMFS_COMPRESS_ZSTD
+	bool "Zstandard (zstd)"
+
+endchoice

@@ -64,6 +64,7 @@ typedef struct vfs_file {
     int flags;
     int fd_flags;
     struct vfse_pipe* pipe;
+    struct socket* socket;
 } vfs_file_t;
 
 extern vfs_node_t* root_node;
@@ -83,6 +84,7 @@ vfs_file_t* dup_file(vfs_file_t* src);
 int vfs_mkdir_node(vfs_node_t* parent, const char* name, uint32_t mode);
 int vfs_create_node_at(vfs_node_t* parent, const char* name, uint32_t mode);
 int vfs_unlink_node(vfs_node_t* parent, const char* name, bool dir);
+int vfs_link_node(vfs_node_t* parent, const char* name, vfs_node_t* target);
 int vfs_symlink_node(vfs_node_t* parent, const char* name, const char* target);
 int vfs_rename_node(vfs_node_t* op, const char* on, vfs_node_t* np, const char* nn);
 

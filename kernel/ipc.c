@@ -1,16 +1,3 @@
-/*
- * zipc - znu native IPC. See Documentation/ipc.md.
- *
- * Locking: one global irq-safe spinlock (ipc_lock) protects every port, handle
- * table, name entry and pending-op record. User memory is validated (mapped) before
- * the lock is taken, then copied with stac/clac inside it, so no page fault can
- * happen under the lock. Sizes are small and bounded, so hold times are short.
- *
- * Blocking: a task that must wait is parked (TASK_WAITING/SLEEPING, WAIT_IPC) and
- * the syscall is *restarted* on wake (rip -= 2 re-executes `syscall`). All copying
- * therefore happens in the caller's own address space, never cross-process, and
- * wakeups are just "mark runnable; the retry decides". Spurious wakeups are harmless.
- */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -28,8 +15,6 @@ extern uintptr_t vmm_virt_to_phys(uint64_t *pml4, uintptr_t virt);
 #define MAX_HANDLES   64
 #define QUEUE_DEPTH   64
 #define MAX_NAMES     32
-
-/* ---- objects ---------------------------------------------------------- */
 
 typedef struct zport zport_t;
 
@@ -73,8 +58,6 @@ static struct { char name[ZIPC_NAME_MAX]; zport_t *port; uint64_t owner; } names
 
 extern uint64_t get_timer_ticks(void);
 
-/* ---- wakeups ---------------------------------------------------------- */
-
 void wake_chan(void *ch)
 {
     for (int i = 0; i < MAX_PROCESSES; i++) {
@@ -89,8 +72,6 @@ void wake_chan(void *ch)
 }
 static void wake_port(zport_t *p) { wake_chan(p); wake_chan(&poll_chan); }
 
-/* ---- port lifetime ---------------------------------------------------- */
-
 static void kmsg_free(kmsg_t *m);
 static void port_drop(zport_t *p, uint32_t rights);
 static void unname(int i);
@@ -102,6 +83,19 @@ static void port_dead(zport_t *p)      /* last receiver gone: nobody can ever re
     p->head = p->tail = NULL;
     p->qlen = 0;
     while (m) { kmsg_t *n = m->next; kmsg_free(m); m = n; }
+}
+
+static void invalidate_handles_for_port(zport_t *p) {
+    for (int pi = 0; pi < MAX_PROCESSES; pi++) {
+        process_t *proc = processes[pi];
+        if (!proc || !proc->ipc) continue;
+        for (int i = 0; i < MAX_HANDLES; i++) {
+            if (proc->ipc->h[i].port == p) {
+                proc->ipc->h[i].port = NULL;
+                proc->ipc->h[i].rights = 0;
+            }
+        }
+    }
 }
 
 static void port_hold(zport_t *p, uint32_t rights)
@@ -129,7 +123,10 @@ static void port_drop(zport_t *p, uint32_t rights)
         }
     }
     if (hup) wake_port(p);
-    if (--p->refs == 0) kfree(p);
+    if (--p->refs == 0) {
+        invalidate_handles_for_port(p);
+        kfree(p);
+    }
 }
 
 static void kmsg_free(kmsg_t *m)
@@ -139,8 +136,6 @@ static void kmsg_free(kmsg_t *m)
     if (m->data) kfree(m->data);
     kfree(m);
 }
-
-/* ---- handle tables ---------------------------------------------------- */
 
 static inline zipc_t hid(const zipc_proc_t *P, int idx) { return ((uint32_t)P->h[idx].gen << 8) | (uint32_t)(idx + 1); }
 
@@ -189,8 +184,6 @@ static zipc_proc_t *proc_ipc(process_t *cur, bool create)
     return cur->ipc;
 }
 
-/* ---- user memory ------------------------------------------------------ */
-
 static bool user_ok(process_t *cur, uint64_t addr, uint64_t len)
 {
     (void)cur;
@@ -207,8 +200,6 @@ static long copy_name(process_t *cur, uint64_t uname, char out[ZIPC_NAME_MAX])
     if (out[0] == '\0') return -ENAMETOOLONG;
     return 0;
 }
-
-/* ---- waiting ---------------------------------------------------------- */
 
 static long wait_on(process_t *cur, zipc_proc_t *P, registers_t *regs, void *chan, int64_t timeout)
 {
@@ -227,8 +218,6 @@ static long wait_on(process_t *cur, zipc_proc_t *P, registers_t *regs, void *cha
     regs->rip -= 2;                       /* re-execute `syscall` when we run again */
     return ZIPC_BLOCK;
 }
-
-/* ---- message build / deliver ------------------------------------------ */
 
 static long msg_from_user(process_t *cur, uint64_t umsg, kmsg_t **out)
 {
@@ -336,8 +325,6 @@ static long deliver(process_t *cur, zipc_proc_t *P, zport_t *port, uint64_t umsg
     wake_port(port);                             /* blocked senders */
     return 0;
 }
-
-/* ---- ops -------------------------------------------------------------- */
 
 static long op_port(process_t *cur, zipc_proc_t *P)
 {
@@ -548,8 +535,6 @@ static long op_stat(process_t *cur, zipc_proc_t *P, zipc_t id, uint64_t ust)
     return 0;
 }
 
-/* ---- entry points ----------------------------------------------------- */
-
 long zipc_syscall(registers_t *regs, uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 {
     process_t *cur = current_process;
@@ -586,15 +571,8 @@ long zipc_syscall(registers_t *regs, uint64_t op, uint64_t a1, uint64_t a2, uint
     return r;
 }
 
-/* ---- kernel-initiated service call (ELF loader handoff) ---------------- */
-/* The kernel is not a process, so it borrows the caller's IPC state to do a
- * zipc CALL to a named service. The caller is parked with the syscall
- * rewound; on the retry zipc_loader_result() consumes the reply. */
-
 #define LOADER_RPC_TIMEOUT_MS  5000
 
-/* Locked helper: abandon an in-flight loader call (timeout, death, error).
- * Queued replies still hold their own refs, so port_drop() is safe here. */
 static void loader_abort_locked(process_t *cur, zipc_proc_t *P)
 {
     zport_t *rp = P->loader.rp;
@@ -743,13 +721,47 @@ void zipc_process_exit(process_t *p)
 
     zipc_proc_t *P = p->ipc;
     if (P) {
+        memset(&P->pend, 0, sizeof P->pend);
+        p->ipc = NULL;
+        {
+            zport_t *ports[MAX_HANDLES];
+            uint32_t rights[MAX_HANDLES];
+            int n = 0;
+            for (int i = 0; i < MAX_HANDLES; i++) {
+                if (!P->h[i].port) continue;
+                ports[n] = P->h[i].port;
+                rights[n] = P->h[i].rights;
+                P->h[i].port = NULL;
+                P->h[i].rights = 0;
+                n++;
+            }
+            /* Temp-hold each unique port once */
+            for (int i = 0; i < n; i++) {
+                int held = 0;
+                for (int j = 0; j < i; j++)
+                    if (ports[j] == ports[i]) { held = 1; break; }
+                if (!held) port_hold(ports[i], 0);
+            }
+            /* Drop each handle's rights (ports protected by temp holds) */
+            for (int i = 0; i < n; i++)
+                port_drop(ports[i], rights[i]);
+            /* Release temp holds */
+            for (int i = 0; i < n; i++) {
+                int released = 0;
+                for (int j = 0; j < i; j++)
+                    if (ports[j] == ports[i]) { released = 1; break; }
+                if (!released) port_drop(ports[i], 0);
+            }
+        }
         if (P->loader.rp) {
             zport_t *rp = P->loader.rp;
             P->loader.rp = NULL;
+            rp->loader_waiting = false;
+            port_hold(rp, 0);
             port_drop(rp, ZIPC_R_SEND);
+            port_drop(rp, ZIPC_R_RECV);
+            port_drop(rp, 0);
         }
-        p->ipc = NULL;
-        for (int i = 0; i < MAX_HANDLES; i++) if (P->h[i].port) hclose(&P->h[i]);
     }
     spinlock_irq_restore(&ipc_lock, fl);
     if (P) kfree(P);

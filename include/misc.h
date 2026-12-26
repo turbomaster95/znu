@@ -20,6 +20,7 @@ int serial_read_nonblock(char* buf, int count);
 int serial_received(void);
 void calibrate_lapic_timer_no_irq(void);
 int lz4_unframe(const uint8_t* source, uint8_t* dest, size_t input_size, size_t max_output);
+int zstd_unframe(const uint8_t* source, uint8_t* dest, size_t input_size, size_t max_output);
 void jump_to_usermode(uintptr_t entry, uintptr_t stack);
 void kernel_reboot(void);
 void kernel_shutdown(void);

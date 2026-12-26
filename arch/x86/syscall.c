@@ -10,6 +10,7 @@
 #include <misc.h>
 #include <stdio.h>
 #include <errno.h>
+#include <socket.h>
 #include <kernel/display.h>
 #include <kernel/tty.h>
 
@@ -218,6 +219,10 @@ long sys_read(int fd, void* buf, size_t count) {
         return (long)n;
     }
 
+    if (file->socket) {
+        return sock_recv(file->socket, buf, count, 0);
+    }
+
     if (!file->node || !file->node->ops || !file->node->ops->read)
         return -EBADF;
 
@@ -268,6 +273,10 @@ long sys_write(int fd, const void* buf, size_t count) {
         }
         semaphore_signal(&p->data_sem);
         return (long)n;
+    }
+
+    if (file->socket) {
+        return sock_send(file->socket, buf, count, 0);
     }
 
     if (!file->node || !file->node->ops || !file->node->ops->write)
@@ -354,6 +363,17 @@ int sys_close(int fd) {
             kfree(p);
         }
     }
+
+    if (file->socket) {
+        struct socket* s = file->socket;
+        if (s->peer) {
+            spinlock_acquire(&s->peer->lock);
+            s->peer->peer = NULL;
+            spinlock_release(&s->peer->lock);
+        }
+        sock_release(s);
+    }
+
     kfree(file);
     return 0;
 }
@@ -467,6 +487,22 @@ static int k_symlinkat(const char* utarget, int dirfd, const char* ulinkpath) {
     return vfs_symlink_node(parent, name, target);
 }
 
+static int k_linkat(int olddirfd, const char* uoldpath, int newdirfd, const char* unewpath, int flags) {
+    (void)flags;
+    char oldpath[4096], newpath[4096];
+    int r = resolve_at_path(olddirfd, uoldpath, oldpath, sizeof(oldpath));
+    if (r < 0) return r;
+    vfs_node_t* node = vfs_path_to_node_nofollow(oldpath);
+    if (!node) return -ENOENT;
+    r = resolve_at_path(newdirfd, unewpath, newpath, sizeof(newpath));
+    if (r < 0) return r;
+    vfs_node_t* parent;
+    char name[128];
+    r = resolve_parent(newpath, &parent, name, sizeof(name));
+    if (r < 0) return r;
+    return vfs_link_node(parent, name, node);
+}
+
 static int k_readlinkat(int dirfd, const char* upath, char* ubuf, size_t bufsize) {
     char abspath[4096];
     int r = resolve_at_path(dirfd, upath, abspath, sizeof(abspath));
@@ -556,6 +592,16 @@ static short poll_revents(vfs_file_t* f) {
             if (p->read_pos != p->write_pos || p->write_closed)
                 r |= POLLIN | (p->write_closed ? POLLHUP : 0);
         }
+        return r;
+    }
+    if (f->socket) {
+        bool readable = false, writable = false;
+        sock_poll(f->socket, &readable, &writable);
+        short r = 0;
+        if (readable) r |= POLLIN;
+        if (writable) r |= POLLOUT;
+        if (f->socket->state == SS_DISCONNECTING || !f->socket->peer)
+            r |= POLLHUP;
         return r;
     }
     if (!f->node) return POLLNVAL;
@@ -1668,8 +1714,11 @@ uint64_t syscall_handler(registers_t* regs) {
         case 264: case 276: // renameat, renameat2
             regs->rax = (uint64_t)k_renameat((int)arg1, (const char*)arg2, (int)arg3, (const char*)arg4);
             return (uint64_t)regs;
-        case 265: case 86: // linkat, link
-            regs->rax = (uint64_t)-EPERM;
+        case 86: // link
+            regs->rax = (uint64_t)k_linkat(AT_FDCWD, (const char*)arg1, AT_FDCWD, (const char*)arg2, 0);
+            return (uint64_t)regs;
+        case 265: // linkat
+            regs->rax = (uint64_t)k_linkat((int)arg1, (const char*)arg2, (int)arg3, (const char*)arg4, (int)arg5);
             return (uint64_t)regs;
         case 266: // symlinkat
             regs->rax = (uint64_t)k_symlinkat((const char*)arg1, (int)arg2, (const char*)arg3);
@@ -1702,6 +1751,240 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)k_poll((struct pollfd*)arg1, (unsigned long)arg2,
                                          arg3 ? (int)((const int64_t*)arg3)[0] * 1000 + ((const int64_t*)arg3)[1] / 1000000 : -1);
             return (uint64_t)regs;
+        case 291: { // epoll_create1
+            int flags = (int)arg1;
+            (void)flags;
+            if (!current_process) { regs->rax = (uint64_t)-ESRCH; return (uint64_t)regs; }
+
+            struct epoll_ctx* ctx = kzalloc(sizeof(*ctx));
+            if (!ctx) { regs->rax = (uint64_t)-ENOMEM; return (uint64_t)regs; }
+
+            int fd = -1;
+            for (int i = 0; i < MAX_FILES; i++) {
+                if (!current_process->files[i] && !epoll_ctxs[i]) { fd = i; break; }
+            }
+            if (fd < 0) { kfree(ctx); regs->rax = (uint64_t)-EMFILE; return (uint64_t)regs; }
+
+            vfs_file_t* file = kzalloc(sizeof(*file));
+            if (!file) { kfree(ctx); regs->rax = (uint64_t)-ENOMEM; return (uint64_t)regs; }
+            file->flags = O_RDWR;
+            current_process->files[fd] = file;
+            epoll_ctxs[fd] = ctx;
+            regs->rax = (uint64_t)fd;
+            return (uint64_t)regs;
+        }
+        case 233: { // epoll_ctl
+            int epfd = (int)arg1;
+            int op = (int)arg2;
+            int fd = (int)arg3;
+            struct epoll_event* event = (struct epoll_event*)arg4;
+            if (!current_process || epfd < 0 || epfd >= MAX_FILES || fd < 0 || fd >= MAX_FILES) {
+                regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
+            }
+            struct epoll_ctx* ctx = epoll_ctxs[epfd];
+            if (!ctx) { regs->rax = (uint64_t)-EINVAL; return (uint64_t)regs; }
+
+            if (op == EPOLL_CTL_ADD) {
+                if (!event) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+                struct epoll_event ev;
+                if (takein(&ev, event, sizeof(ev)) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+                for (int i = 0; i < MAX_EPOLL_WATCH; i++) {
+                    if (!ctx->watches[i].active) {
+                        ctx->watches[i].fd = fd;
+                        ctx->watches[i].events = ev.events;
+                        ctx->watches[i].active = true;
+                        ctx->watch_count++;
+                        regs->rax = 0;
+                        return (uint64_t)regs;
+                    }
+                }
+                regs->rax = (uint64_t)-ENOMEM;
+            } else if (op == EPOLL_CTL_DEL) {
+                for (int i = 0; i < MAX_EPOLL_WATCH; i++) {
+                    if (ctx->watches[i].active && ctx->watches[i].fd == fd) {
+                        ctx->watches[i].active = false;
+                        ctx->watch_count--;
+                        regs->rax = 0;
+                        return (uint64_t)regs;
+                    }
+                }
+                regs->rax = (uint64_t)-ENOENT;
+            } else if (op == EPOLL_CTL_MOD) {
+                if (!event) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+                struct epoll_event ev;
+                if (takein(&ev, event, sizeof(ev)) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+                bool found = false;
+                for (int i = 0; i < MAX_EPOLL_WATCH; i++) {
+                    if (ctx->watches[i].active && ctx->watches[i].fd == fd) {
+                        ctx->watches[i].events = ev.events;
+                        found = true;
+                        break;
+                    }
+                }
+                regs->rax = found ? 0 : -ENOENT;
+            } else {
+                regs->rax = (uint64_t)-EINVAL;
+            }
+            return (uint64_t)regs;
+        }
+        case 232: { // epoll_wait
+            int epfd = (int)arg1;
+            struct epoll_event* events = (struct epoll_event*)arg2;
+            int maxevents = (int)arg3;
+            int timeout = (int)arg4;
+            if (!current_process || epfd < 0 || epfd >= MAX_FILES || !events || maxevents <= 0) {
+                regs->rax = (uint64_t)-EINVAL; return (uint64_t)regs;
+            }
+            struct epoll_ctx* ctx = epoll_ctxs[epfd];
+            if (!ctx) { regs->rax = (uint64_t)-EINVAL; return (uint64_t)regs; }
+
+            int ready = 0;
+            for (int elapsed = 0; ; elapsed++) {
+                ready = 0;
+                for (int i = 0; i < MAX_EPOLL_WATCH && ready < maxevents; i++) {
+                    if (!ctx->watches[i].active) continue;
+                    int fd = ctx->watches[i].fd;
+                    if (fd >= MAX_FILES || !current_process->files[fd]) continue;
+                    short rev = poll_revents(current_process->files[fd]) & (ctx->watches[i].events | POLLERR | POLLHUP);
+                    if (rev) {
+                        struct epoll_event ev;
+                        ev.events = rev;
+                        ev.data = fd;
+                        if (takeout(&events[ready], &ev, sizeof(ev)) < 0) {
+                            regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs;
+                        }
+                        ready++;
+                    }
+                }
+                if (ready || timeout == 0 || (timeout > 0 && elapsed >= timeout)) break;
+                sleep(1);
+            }
+            regs->rax = (uint64_t)ready;
+            return (uint64_t)regs;
+        }
+        case 281: { // epoll_pwait
+            int epfd = (int)arg1;
+            struct epoll_event* events = (struct epoll_event*)arg2;
+            int maxevents = (int)arg3;
+            int timeout = (int)arg4;
+            (void)arg5; /* sigmask - not implemented */
+            if (!current_process || epfd < 0 || epfd >= MAX_FILES || !events || maxevents <= 0) {
+                regs->rax = (uint64_t)-EINVAL; return (uint64_t)regs;
+            }
+            struct epoll_ctx* ctx = epoll_ctxs[epfd];
+            if (!ctx) { regs->rax = (uint64_t)-EINVAL; return (uint64_t)regs; }
+
+            int ready = 0;
+            for (int elapsed = 0; ; elapsed++) {
+                ready = 0;
+                for (int i = 0; i < MAX_EPOLL_WATCH && ready < maxevents; i++) {
+                    if (!ctx->watches[i].active) continue;
+                    int fd = ctx->watches[i].fd;
+                    if (fd >= MAX_FILES || !current_process->files[fd]) continue;
+                    short rev = poll_revents(current_process->files[fd]) & (ctx->watches[i].events | POLLERR | POLLHUP);
+                    if (rev) {
+                        struct epoll_event ev;
+                        ev.events = rev;
+                        ev.data = fd;
+                        if (takeout(&events[ready], &ev, sizeof(ev)) < 0) {
+                            regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs;
+                        }
+                        ready++;
+                    }
+                }
+                if (ready || timeout == 0 || (timeout > 0 && elapsed >= timeout)) break;
+                sleep(1);
+            }
+            regs->rax = (uint64_t)ready;
+            return (uint64_t)regs;
+        }
+        case 41: { // socket
+            int domain = (int)arg1;
+            int type = (int)arg2;
+            int protocol = (int)arg3;
+            if (!current_process) { regs->rax = (uint64_t)-ESRCH; return (uint64_t)regs; }
+
+            struct socket* sock = NULL;
+            int ret = sock_create(domain, type, protocol, &sock);
+            if (ret < 0) { regs->rax = (uint64_t)ret; return (uint64_t)regs; }
+
+            int fd = -1;
+            for (int i = 0; i < MAX_FILES; i++) {
+                if (!current_process->files[i]) { fd = i; break; }
+            }
+            if (fd < 0) { sock_release(sock); regs->rax = (uint64_t)-EMFILE; return (uint64_t)regs; }
+
+            vfs_file_t* file = kzalloc(sizeof(*file));
+            if (!file) { sock_release(sock); regs->rax = (uint64_t)-ENOMEM; return (uint64_t)regs; }
+            file->flags = O_RDWR;
+            file->socket = sock;
+            current_process->files[fd] = file;
+            regs->rax = (uint64_t)fd;
+            return (uint64_t)regs;
+        }
+        case 49: { // bind
+            int sockfd = (int)arg1;
+            const void* addr = (const void*)arg2;
+            int addrlen = (int)arg3;
+            if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
+                regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
+            }
+            vfs_file_t* file = current_process->files[sockfd];
+            if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
+            regs->rax = (uint64_t)sock_bind(file->socket, addr, addrlen);
+            return (uint64_t)regs;
+        }
+        case 50: { // listen
+            int sockfd = (int)arg1;
+            int backlog = (int)arg2;
+            if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
+                regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
+            }
+            vfs_file_t* file = current_process->files[sockfd];
+            if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
+            regs->rax = (uint64_t)sock_listen(file->socket, backlog);
+            return (uint64_t)regs;
+        }
+        case 42: { // connect
+            int sockfd = (int)arg1;
+            const void* addr = (const void*)arg2;
+            int addrlen = (int)arg3;
+            if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
+                regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
+            }
+            vfs_file_t* file = current_process->files[sockfd];
+            if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
+            regs->rax = (uint64_t)sock_connect(file->socket, addr, addrlen);
+            return (uint64_t)regs;
+        }
+        case 43: { // accept
+            int sockfd = (int)arg1;
+            void* addr = (void*)arg2;
+            int* addrlen = (int*)arg3;
+            if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
+                regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
+            }
+            vfs_file_t* file = current_process->files[sockfd];
+            if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
+
+            struct socket* newsock = NULL;
+            int ret = sock_accept(file->socket, &newsock);
+            if (ret < 0) { regs->rax = (uint64_t)ret; return (uint64_t)regs; }
+
+            int nfd = -1;
+            for (int i = 0; i < MAX_FILES; i++) {
+                if (!current_process->files[i]) { nfd = i; break; }
+            }
+            if (nfd < 0) { sock_release(newsock); regs->rax = (uint64_t)-EMFILE; return (uint64_t)regs; }
+
+            vfs_file_t* nfile = kzalloc(sizeof(*nfile));
+            if (!nfile) { sock_release(newsock); regs->rax = (uint64_t)-ENOMEM; return (uint64_t)regs; }
+            nfile->flags = O_RDWR;
+            nfile->socket = newsock;
+            current_process->files[nfd] = nfile;
+            regs->rax = (uint64_t)nfd;
+            return (uint64_t)regs;
+        }
         case 39: // getpid
             if (current_process) {
                 regs->rax = current_process->pid;

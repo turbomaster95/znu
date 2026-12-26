@@ -122,27 +122,29 @@ void kmain(void) {
     void* initrd_addr = mod_res->modules[0]->address;
     size_t initrd_size = mod_res->modules[0]->size;
     
-    // Check for LZ4 magic number (Standard: 0x184D2204, Legacy: 0x184C2102)
     uint32_t magic = *(uint32_t*)initrd_addr;
     p_debug("kernel", "Initramfs magic: 0x%x", magic);
-    if (magic == 0x184D2204 || magic == 0x184C2102) {
-        p_info("kernel", "Detected LZ4 compressed initramfs (%s)", 
-                magic == 0x184D2204 ? "Standard" : "Legacy");
-        // Allocate a buffer for decompression (64MB)
-        size_t decomp_size_max = 64 * 1024 * 1024;
+
+    /* Check for Zstandard compressed initramfs (magic 0xfd2fb528) */
+    if (magic == 0xFD2FB528) {
+        p_info("kernel", "Detected Zstandard compressed initramfs");
+        /* The initramfs typically decompresses to 200-300 MiB.
+         * Allocate a 512 MiB buffer — large enough for any initramfs we'll ship. */
+        size_t const decomp_size_max = 512 * 1024 * 1024;
         void* decomp_buffer = kmalloc(decomp_size_max);
         if (!decomp_buffer) {
             panic("Failed to allocate buffer for initramfs decompression!");
         }
-        
-        int actual_size = lz4_unframe(initrd_addr, decomp_buffer, initrd_size, decomp_size_max);
+        int actual_size = zstd_unframe(initrd_addr, decomp_buffer, initrd_size,
+                                       decomp_size_max);
         if (actual_size < 0) {
-            debugerr("LZ4 decompression failed with code %d", actual_size);
+            debugerr("Zstd decompression failed with code %d", actual_size);
             panic("Initramfs decompression failed!");
         }
-        
         p_info("kernel", "Decompressed initramfs: %d bytes", actual_size);
         initrd_addr = decomp_buffer;
+    } else {
+        panic("Unsupported initramfs compression format!");
     }
 
     enable_smap();
@@ -158,6 +160,17 @@ void kmain(void) {
 
     p_info("kernel", "Parsing initramfs at %p...", initrd_addr);
     cpio_parse(initrd_addr);
+
+    /* Make /tmp writable so Xorg can create lock files and sockets */
+    vfs_node_t* tmp_node = vfs_path_to_node("/tmp");
+    if (tmp_node) tmp_node->mode = 0777;
+
+    /* Create /var/log directory */
+    vfs_node_t* var_node = vfs_path_to_node("/var");
+    if (var_node) {
+        vfs_node_t* log_node = vfs_path_to_node("/var/log");
+        if (!log_node) vfs_mkdir_node(var_node, "log", 0755);
+    }
 
     vfs_node_t* init_node = vfs_path_to_node("/bin/init");
     if (!init_node) {

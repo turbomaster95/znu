@@ -174,4 +174,12 @@ void devfs_init(void) {
 
     vfs_node_t* zero_node = vfs_create_node("zero", VFS_FILE);
     if (zero_node) { zero_node->ops = &devfs_zero_ops; vfs_add_child(dev_root, zero_node); }
+
+    /* DRM device for Xorg modesetting probe */
+    vfs_node_t* dri_dir = vfs_create_node("dri", VFS_DIRECTORY);
+    if (dri_dir) {
+        vfs_add_child(dev_root, dri_dir);
+        vfs_node_t* card0 = vfs_create_node("card0", VFS_DEVICE);
+        if (card0) { card0->ops = &devfs_null_ops; vfs_add_child(dri_dir, card0); }
+    }
 }
