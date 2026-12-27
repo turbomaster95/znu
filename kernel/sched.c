@@ -10,6 +10,7 @@
 #include <znu/uaccess.h>
 #include <errno.h>
 #include <socket.h>
+#include <fault.h>
 
 extern void force_context_restore(registers_t* regs) NORETURN;
 extern uint64_t next_pid;
@@ -204,7 +205,7 @@ static void process_close_files(process_t* proc) {
         kfree(proc->files[i]);
         proc->files[i] = NULL;
 
-        if (epoll_ctxs[i]) {
+        if (epoll_ctxs[i] && epoll_ctxs[i]->owner_pid == proc->pid) {
             kfree(epoll_ctxs[i]);
             epoll_ctxs[i] = NULL;
         }
@@ -439,6 +440,17 @@ int do_wait(int pid, int* status, int options, bool* should_block) {
             continue;
 
         has_children = true;
+
+        if (child->state == TASK_STOPPED && child->wait_reason == WAIT_PTRACE) {
+            if (status) {
+                int wstatus = (SIGTRAP << 8) | 0x7f;
+                if (takeout(status, &wstatus, sizeof(wstatus)) < 0)
+                    return -EFAULT;
+            }
+
+            // dont reap it, child is alive but stopped
+            return (int)child->pid;
+        }
 
         if (child->state != TASK_ZOMBIE)
             continue;

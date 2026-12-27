@@ -182,48 +182,45 @@ registers_t* k_exception_handler(registers_t *regs) {
         smp_flush_logs_to_screen();
         #endif
 
-    } else if (int_no == 33) {
-	    uint8_t status = inb(0x64);
-	    if (status & 1) {
-	            uint8_t scancode = inb(0x60);
-		    // p_debug("[kbd] scancode=0x%x", scancode);
-	            static bool ctrl_pressed = false;
-	            if (scancode == 0x1D) ctrl_pressed = true;
-	            else if (scancode == 0x9D) ctrl_pressed = false; // Release
-
-	            if (ctrl_pressed && scancode == 0x2E) {
-	                if (current_process && current_process->pid > 1) { // Don't kill init
-	                    extern void kernel_signal_raise(process_t* proc, int signum);
-	                    kernel_signal_raise(current_process, SIGINT);
-	                }
-	            } else {
-	                keyboard_handle_scancode(scancode);
-	            }
-            }
-	    outb(0x20, 0x20); // ACK the irq always
-
-	    lapic_eoi();
-    } else if (int_no == IPI_WAKEUP_VECTOR) {
-	    // do nothing here, this will wake up the AP's
-	    serial_putchar('W');
-	    lapic_eoi();
-    } else if (int_no == 44) {
+    } else if (int_no == 33 || int_no == 44) {
+        /* Unified PS/2 drain. Keyboard and mouse share ONE 8042 output
+           buffer; status bit 0x20 says which device the byte came from.
+           Handlers that read port 0x60 unconditionally steal the other
+           device's byte, leaving the 8042 IRQ lines stuck high with no
+           new edges - which wedges ALL PS/2 input. Drain the whole
+           queue on either IRQ and route each byte by its source bit. */
         for (;;) {
             uint8_t status = inb(0x64);
-            if (!(status & 1) || !(status & 0x20)) break;
+            if (!(status & 1)) break;
             uint8_t b = inb(0x60);
-            static uint8_t pkt[3];
-            static int idx = 0;
-            if (idx != 0 || (b & 0x08)) {
-                pkt[idx++] = b;
-                if (idx == 3) {
-                    keyboard_push_mouse_packet(pkt[0], pkt[1], pkt[2]);
-                    idx = 0;
+            if (status & 0x20) { /* mouse byte */
+                static uint8_t pkt[3];
+                static int idx = 0;
+                if (idx != 0 || (b & 0x08)) {
+                    pkt[idx++] = b;
+                    if (idx == 3) {
+                        keyboard_push_mouse_packet(pkt[0], pkt[1], pkt[2]);
+                        idx = 0;
+                    }
+                }
+            } else { /* keyboard scancode */
+                static bool ctrl_pressed = false;
+                if (b == 0x1D) ctrl_pressed = true;
+                else if (b == 0x9D) ctrl_pressed = false; // Release
+                if (ctrl_pressed && b == 0x2E) {
+                    if (current_process && current_process->pid > 1) { // Don't kill init
+                        extern void kernel_signal_raise(process_t* proc, int signum);
+                        kernel_signal_raise(current_process, SIGINT);
+                    }
+                } else {
+                    keyboard_handle_scancode(b);
                 }
             }
         }
-        outb(0xA0, 0x20);
-        outb(0x20, 0x20);
+        if (int_no > 40) outb(0xA0, 0x20); /* slave EOI (IRQ12 cascade) */
+        outb(0x20, 0x20); /* master EOI */
+    } else if (int_no == IPI_WAKEUP_VECTOR) {
+        serial_putchar('W');
         lapic_eoi();
     } else if (int_no >= 32 && int_no <= 47 && int_no != 33) {
 	if (interrupt_handlers[int_no] != NULL) {

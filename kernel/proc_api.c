@@ -299,8 +299,9 @@ static int staged_commit(process_t *cur, proc_handle_t *h, registers_t *regs)
     if (!cur) return -ESRCH;
     uint64_t *old_pml4 = cur->pml4;
 
+    extern int sys_close(int fd);
     for (int i = 3; i < MAX_FILES; i++) {
-        if (cur->files[i]) { vfse_close(i); cur->files[i] = NULL; }
+        if (cur->files[i] && (cur->files[i]->fd_flags & 1)) sys_close(i);
     }
 
     cur->pml4 = staged->pml4;

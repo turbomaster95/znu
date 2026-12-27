@@ -13,8 +13,10 @@
 #define AF_UNIX   1
 #define AF_INET   2
 
-#define SOCK_STREAM 1
-#define SOCK_DGRAM  2
+#define SOCK_STREAM   1
+#define SOCK_DGRAM    2
+#define SOCK_CLOEXEC  0x80000
+#define SOCK_NONBLOCK 0x800
 
 #define SOL_SOCKET 1
 #define SO_REUSEADDR 2
@@ -74,19 +76,21 @@ int sock_poll(struct socket* sock, bool* readable, bool* writable);
 struct epoll_event {
     uint32_t events;
     int64_t data;
-};
+} __attribute__((packed));
 
 #define MAX_EPOLL_WATCH 64
 
 struct epoll_watch {
     int fd;
     uint32_t events;
+    uint64_t data;
     bool active;
 };
 
 struct epoll_ctx {
     struct epoll_watch watches[MAX_EPOLL_WATCH];
     int watch_count;
+    uint64_t owner_pid;
 };
 
 extern struct epoll_ctx* epoll_ctxs[MAX_FILES];

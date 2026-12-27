@@ -24,11 +24,12 @@ static void vfse_free_file(vfse_file_t* f) {
     if (f->pipe) {
         struct vfse_pipe* p = f->pipe;
 
-        /* Mark this end closed */
-        if (f->flags == VFSE_O_RDONLY)
-            p->read_closed = true;
-        else
-            p->write_closed = true;
+        /* Mark this end closed when its last reference is gone */
+        if (f->flags == VFSE_O_RDONLY) {
+            if (p->read_refs > 0 && --p->read_refs == 0) p->read_closed = true;
+        } else {
+            if (p->write_refs > 0 && --p->write_refs == 0) p->write_closed = true;
+        }
 
         /* Wake the other side so it sees EOF / EPIPE */
         semaphore_signal(&p->data_sem);
@@ -537,6 +538,8 @@ int vfse_pipe(int pipefd[2]) {
     p->write_pos = 0;
     p->read_closed = false;
     p->write_closed = false;
+    p->read_refs = 1;
+    p->write_refs = 1;
     p->ref_count = 2;
 
     semaphore_init(&p->data_sem, 0);  // no data yet

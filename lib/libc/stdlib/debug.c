@@ -16,12 +16,12 @@ extern void smp_enqueue_log(const char* str);
 #endif
 
 extern bool using_bga;
-extern bool screen_lock;
+extern bool screen_is_locked(void);
 
 static void raw_putchar(char c) {
     if (get_cpu_id() == 0) {
         outb(0xe9, c);
-        if (vmm_ready && !screen_lock) {
+        if (vmm_ready && !screen_is_locked()) {
             if (c == '\n') terminal_putchar('\r');
             terminal_putchar(c);
         }

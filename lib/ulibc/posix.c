@@ -6,6 +6,8 @@ struct timezone;
 #include <stdarg.h>
 #include <stdio.h>
 #include <syscall.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/time.h>
@@ -65,6 +67,17 @@ static inline long syscall2(uint64_t n, uint64_t a1, uint64_t a2) {
 static inline long syscall3(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3) {
     long ret;
     __asm__ volatile ("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2), "d"(a3) : "rcx", "r11", "memory");
+    return syscall_errno(ret);
+}
+
+static inline long syscall5(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
+                            uint64_t a4, uint64_t a5) {
+    register uint64_t r10 asm("r10") = a4;
+    register uint64_t r8 asm("r8") = a5;
+    long ret;
+    __asm__ volatile ("syscall" : "=a"(ret)
+                      : "a"(n), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8)
+                      : "rcx", "r11", "memory");
     return syscall_errno(ret);
 }
 
@@ -814,3 +827,66 @@ char *dirname(char *path) {
     *p = '\0';
     return path;
 }
+
+#include <sys/un.h>
+
+int socket(int domain, int type, int protocol) {
+    return (int)syscall3(41, domain, type, protocol);
+}
+
+int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    return (int)syscall3(49, sockfd, (uint64_t)addr, addrlen);
+}
+
+int listen(int sockfd, int backlog) {
+    return (int)syscall2(50, sockfd, backlog);
+}
+
+int accept(int sockfd, struct sockaddr *restrict addr, socklen_t *restrict addrlen) {
+    return (int)syscall3(43, sockfd, (uint64_t)addr, (uint64_t)addrlen);
+}
+
+int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    return (int)syscall3(42, sockfd, (uint64_t)addr, addrlen);
+}
+
+ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
+    return (ssize_t)syscall4(44, sockfd, (uint64_t)buf, len, flags);
+}
+
+ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
+    return (ssize_t)syscall4(45, sockfd, (uint64_t)buf, len, flags);
+}
+
+ssize_t recvfrom(int sockfd, void *restrict buf, size_t len, int flags,
+                 struct sockaddr *restrict src_addr, socklen_t *restrict addrlen) {
+    return (ssize_t)syscall6(46, sockfd, (uint64_t)buf, len, flags,
+                             (uint64_t)src_addr, (uint64_t)addrlen);
+}
+
+ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
+               const struct sockaddr *dest_addr, socklen_t addrlen) {
+    return (ssize_t)syscall6(47, sockfd, (uint64_t)buf, len, flags,
+                             (uint64_t)dest_addr, addrlen);
+}
+
+ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
+    return (ssize_t)syscall3(48, sockfd, (uint64_t)msg, flags);
+}
+
+ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
+    return (ssize_t)syscall3(51, sockfd, (uint64_t)msg, flags);
+}
+
+int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen) {
+    return (int)syscall5(54, sockfd, level, optname, (uint64_t)optval, (uint64_t)optlen);
+}
+
+int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen) {
+    return (int)syscall5(55, sockfd, level, optname, (uint64_t)optval, optlen);
+}
+
+int shutdown(int sockfd, int how) {
+    return (int)syscall2(56, sockfd, how);
+}
+

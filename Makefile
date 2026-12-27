@@ -497,7 +497,7 @@ quiet_cmd_cpio_lz4 = MKCPIO  initramfs.cpio (lz4)
       cmd_cpio_lz4 = (cd $(srctree)/configs/sysroot && find . -mindepth 1 -not -path '*/.*' | $(CPIO) --quiet -o -H newc | $(PV) -f -s $(sysroot_bytes) | $(LZ4) -9) > $(srctree)/configs/iso_root/boot/initramfs.cpio
 
 quiet_cmd_cpio_zstd = MKCPIO  initramfs.cpio (zstd)
-      cmd_cpio_zstd = (cd $(srctree)/configs/sysroot && find . -mindepth 1 -not -path '*/.*' | $(CPIO) --quiet -o -H newc | $(PV) -f -s $(sysroot_bytes) | $(ZSTD) -12) > $(srctree)/configs/iso_root/boot/initramfs.cpio
+      cmd_cpio_zstd = (cd $(srctree)/configs/sysroot && find . -mindepth 1 -not -path '*/.*' | $(CPIO) --quiet -o -H newc | $(PV) -f -s $(sysroot_bytes) | $(ZSTD) -9) > $(srctree)/configs/iso_root/boot/initramfs.cpio
 
 ISO_OUTPUTS :=
 

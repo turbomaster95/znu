@@ -13,8 +13,7 @@
 #include <socket.h>
 #include <kernel/display.h>
 #include <kernel/tty.h>
-
-extern tty_t ttys[MAX_TTYS];
+#include <fault.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <entropy.h>
@@ -23,6 +22,8 @@ extern tty_t ttys[MAX_TTYS];
 #include <znu_syscalls.h>
 #include <znu/uaccess.h>
 #include <sysctl.h>
+#include <input.h>
+#include <kernel/arch-fulfills.h>
 
 extern void hcf(void);
 extern void enable_nx_bit(void);
@@ -30,6 +31,7 @@ extern void syscall_entry(void);
 extern void kernel_reboot(void);
 extern void kernel_shutdown(void);
 extern drbg_ctx_t k_drbg;
+extern tty_t ttys[MAX_TTYS];
 
 #define GRND_NONBLOCK 0x0001
 #define GRND_RANDOM   0x0002
@@ -203,12 +205,13 @@ long sys_read(int fd, void* buf, size_t count) {
     if (file->pipe) {
         struct vfse_pipe* p = file->pipe;
         if (p->read_closed) return 0;
-        if ((file->flags & O_NONBLOCK)) {
-            if (!semaphore_try_wait(&p->data_sem)) return -EAGAIN;
-        } else {
+        while (p->read_pos == p->write_pos) {
+            if (p->write_closed) return 0;
+            if (file->flags & O_NONBLOCK) return -EAGAIN;
+            // Stale wakeups are harmless: always re-check the ring state.
             semaphore_wait(&p->data_sem);
+            if (p->read_closed) return 0;
         }
-        if (p->write_closed && p->read_pos == p->write_pos) return 0;
         size_t n = 0;
         uint8_t* dst = (uint8_t*)buf;
         while (n < count && p->read_pos != p->write_pos) {
@@ -225,6 +228,22 @@ long sys_read(int fd, void* buf, size_t count) {
 
     if (!file->node || !file->node->ops || !file->node->ops->read)
         return -EBADF;
+
+    /* Block on evdev/mice input nodes when no data is available.
+       Without this, callers like evtest busy-loop on -EAGAIN and freeze the system. */
+    if (evdev_is_node(file->node)) {
+        while (!evdev_has_pending_events(file->node)) {
+            if (file->flags & O_NONBLOCK) return -EAGAIN;
+            current_process->wait_reason = WAIT_IPC;
+            current_process->wait_channel = file->node;
+            current_process->wait_pid = -1;
+            current_process->state = TASK_WAITING;
+            arch_enable_interrupts();
+            arch_ret_halt();
+            arch_disable_interrupts();
+            if (!current_process) return -EINTR;
+        }
+    }
 
     uint8_t kbuf[UIO_BUFSZ];
     size_t done = 0;
@@ -256,22 +275,24 @@ long sys_write(int fd, const void* buf, size_t count) {
 
     if (file->pipe) {
         struct vfse_pipe* p = file->pipe;
-        if (p->write_closed) return -EPIPE;
-        if ((file->flags & O_NONBLOCK)) {
-            if (!semaphore_try_wait(&p->space_sem)) return -EAGAIN;
-        } else {
+        const uint8_t* src = (const uint8_t*)buf;
+        size_t n = 0;
+        while (n < count) {
+            if (p->read_closed) return n ? (long)n : -EPIPE;
+            size_t wrote = 0;
+            while (n < count) {
+                size_t next = (p->write_pos + 1) % p->size;
+                if (next == p->read_pos) break;
+                p->buffer[p->write_pos] = src[n++];
+                p->write_pos = next;
+                wrote++;
+            }
+            if (wrote) semaphore_signal(&p->data_sem);
+            if (n == count) break;
+            if (file->flags & O_NONBLOCK) return n ? (long)n : -EAGAIN;
+            // Ring is full; wait for the reader to drain space.
             semaphore_wait(&p->space_sem);
         }
-        if (p->read_closed) return -EPIPE;
-        size_t n = 0;
-        const uint8_t* src = (const uint8_t*)buf;
-        while (n < count) {
-            size_t next = (p->write_pos + 1) % p->size;
-            if (next == p->read_pos) break;
-            p->buffer[p->write_pos] = src[n++];
-            p->write_pos = next;
-        }
-        semaphore_signal(&p->data_sem);
         return (long)n;
     }
 
@@ -311,7 +332,7 @@ static int k_open(int dirfd, const char* upath, int flags, uint32_t mode) {
         char name[128];
         r = resolve_parent(abspath, &parent, name, sizeof(name));
         if (r < 0) return r;
-        uint32_t perm = (mode ? (mode & 0777) : 0666) & ~current_process->umask;
+        uint32_t perm = (mode ? (mode & 07777) : 0666) & ~current_process->umask;
         r = vfs_create_node_at(parent, name, perm);
         if (r < 0) return r;
         node = vfs_find_child(parent, name);
@@ -331,6 +352,9 @@ static int k_open(int dirfd, const char* upath, int flags, uint32_t mode) {
             file->pos = (flags & O_APPEND) ? node->size : 0;
             file->flags = flags;
             file->fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
+            if (node->type == VFS_SOCKET) {
+                file->socket = (struct socket*)node->data;
+            }
             current_process->files[i] = file;
             return i;
         }
@@ -354,8 +378,11 @@ int sys_close(int fd) {
 
     if (file->pipe) {
         struct vfse_pipe* p = file->pipe;
-        if ((file->flags & O_ACCMODE) == O_RDONLY) p->read_closed = true;
-        else p->write_closed = true;
+        if ((file->flags & O_ACCMODE) == O_RDONLY) {
+            if (p->read_refs > 0 && --p->read_refs == 0) p->read_closed = true;
+        } else {
+            if (p->write_refs > 0 && --p->write_refs == 0) p->write_closed = true;
+        }
         semaphore_signal(&p->data_sem);
         semaphore_signal(&p->space_sem);
         if (--p->ref_count <= 0) {
@@ -374,6 +401,11 @@ int sys_close(int fd) {
         sock_release(s);
     }
 
+    if (epoll_ctxs[fd] && current_process && epoll_ctxs[fd]->owner_pid == current_process->pid) {
+        kfree(epoll_ctxs[fd]);
+        epoll_ctxs[fd] = NULL;
+    }
+
     kfree(file);
     return 0;
 }
@@ -389,6 +421,8 @@ static int k_pipe(int fds[2], int flags) {
     p->write_pos = 0;
     p->read_closed = false;
     p->write_closed = false;
+    p->read_refs = 1;
+    p->write_refs = 1;
     p->ref_count = 2;
     semaphore_init(&p->data_sem, 0);
     semaphore_init(&p->space_sem, 1);
@@ -459,7 +493,7 @@ static int k_mkdirat(int dirfd, const char* upath, uint32_t mode) {
     char name[128];
     r = resolve_parent(abspath, &parent, name, sizeof(name));
     if (r < 0) return r;
-    uint32_t perm = (mode ? (mode & 0777) : 0777) & ~current_process->umask;
+    uint32_t perm = (mode ? (mode & 07777) : 0777) & ~current_process->umask;
     return vfs_mkdir_node(parent, name, perm);
 }
 
@@ -538,7 +572,7 @@ static int k_fchmodat(int dirfd, const char* upath, uint32_t mode, int flags) {
     vfs_node_t* node = (flags & AT_SYMLINK_NOFOLLOW)
         ? vfs_path_to_node_nofollow(abspath) : vfs_path_to_node(abspath);
     if (!node) return -ENOENT;
-    node->mode = mode & 0777;
+    node->mode = mode & 07777;
     return 0;
 }
 
@@ -605,6 +639,11 @@ static short poll_revents(vfs_file_t* f) {
         return r;
     }
     if (!f->node) return POLLNVAL;
+    if (evdev_is_node(f->node)) {
+        short r = POLLOUT;
+        if (evdev_has_pending_events(f->node)) r |= POLLIN;
+        return r;
+    }
     if (f->node == tty_devices[0].node || f->node == tty_devices[1].node) {
         tty_t* t = (f->node == tty_devices[1].node)
             ? tty_devices[1].tty : &ttys[active_tty];
@@ -770,7 +809,7 @@ static void fill_stat(vfs_node_t* node, struct stat* kstat) {
         ? strlen(node->link_target) : node->size;
     kstat->st_blksize = 4096;
     kstat->st_blocks = (kstat->st_size + 511) / 512;
-    int perm = node->mode ? (node->mode & 0777)
+    int perm = node->mode ? (node->mode & 07777)
         : (node->type == VFS_DEVICE ? 0666 : 0755);
     if (node->type == VFS_FILE) kstat->st_mode = S_IFREG | perm;
     else if (node->type == VFS_DIRECTORY) kstat->st_mode = S_IFDIR | perm;
@@ -1241,34 +1280,43 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
 }   
 
 static size_t ioctl_buf_size(unsigned long request) {
-    switch (request) {
-    case 0x5401: case 0x5402: case 0x5403: case 0x5404: return 60;
-    case 0x5413: return 8;
-    case 0x4600: case 0x4601: return 160;
-    case 0x4602: return 68;
-    case 0x4611: return 4;
+    unsigned int cmd = (unsigned int)request;
+    switch (cmd) {
+    case 0x4600: case 0x4601: return 160; // sizeof(struct fb_var_screeninfo)
+    case 0x4602: return 80;   // sizeof(struct fb_fix_screeninfo)
+    case 0x4611: return 4; // sizeof(int)
     default: break;
     }
-    unsigned dir = (unsigned)(request >> 30);
-    unsigned size = (unsigned)((request >> 16) & 0xFFFF);
-    if ((dir == 2 || dir == 3) && (request & 0xFF00) == 0x4500 && size <= 256)
+    unsigned dir = (unsigned)(cmd >> 30);
+    unsigned size = (unsigned)((cmd >> 16) & 0x3FFF);
+    if ((dir == 2 || dir == 3) && size > 0)
         return size;
     return 0;
 }
 
 long sys_ioctl(int fd, unsigned long request, void* argp) {
+    unsigned int cmd = (unsigned int)request;
     if (!current_process || fd < 0 || fd >= MAX_FILES) return -EBADF;
     vfs_file_t* file = current_process->files[fd];
     if (!file || !file->node || !file->node->ops || !file->node->ops->ioctl)
         return -ENOTTY;
 
-    size_t sz = ioctl_buf_size(request);
+    bool by_value = (cmd == 0x4611 || cmd == EVIOCGRAB);
+    size_t sz = ioctl_buf_size(cmd);
     uint8_t kbuf[256] = {0};
     if (sz > sizeof(kbuf)) return -EINVAL;
-    if (argp && sz && takein(kbuf, argp, sz) < 0) return -EFAULT;
+    if (by_value) {
+        int value = (int)(uintptr_t)argp;
+        memcpy(kbuf, &value, sizeof(value));
+    } else {
+        if (sz && !argp) return -EFAULT;
+        if (sz && takein(kbuf, argp, sz) < 0)
+            return -EFAULT;
+    }
 
-    int r = vfs_ioctl(file->node, request, kbuf);
-    if (r >= 0 && argp && sz && ((request >> 30) & 3) == 2) {
+    int r = vfs_ioctl(file->node, cmd, kbuf);
+    p_debug("sys", "ioctl(fd=%d request=%#lx argp=%p r=%d)", fd, (unsigned long)request, argp, r);
+    if (r >= 0 && !by_value && sz) {
         if (takeout(argp, kbuf, sz) < 0) return -EFAULT;
     }
     return r;
@@ -1461,6 +1509,23 @@ uint64_t syscall_handler(registers_t* regs) {
      //   current_process->kstack_top, (uint64_t)__builtin_frame_address(0),
        // current_process->kstack_top - (uint64_t)__builtin_frame_address(0));   
     int64_t num = (int64_t)regs->rax;
+
+    if (current_process && current_process->syscall_trace &&
+        current_process->ptrace_parent != 0) {
+
+        current_process->in_syscall_entry = true;
+        current_process->syscall_nr = num;
+
+        current_process->state = TASK_STOPPED;
+        current_process->wait_reason = WAIT_PTRACE;
+        current_process->wait_channel = NULL;
+
+        kernel_signal_raise(current_process, SIGTRAP);
+
+        regs->rip -= 2;  // restart sys instruction on resume
+        return 1;
+    }
+
     uint64_t arg1 = regs->rdi;
     uint64_t arg2 = regs->rsi;
     uint64_t arg3 = regs->rdx;
@@ -1499,15 +1564,19 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)sys_lseek((int)arg1, (int64_t)arg2, (int)arg3);
             return (uint64_t)regs;
         case 17: // pread64
+            p_debug("sys", "pread64(fd=%d buf=%p len=%zu off=%llu)", (int)arg1, (void*)arg2, (size_t)arg3, (unsigned long long)arg4);
             regs->rax = (uint64_t)sys_pread((int)arg1, (void*)arg2, (size_t)arg3, arg4);
             return (uint64_t)regs;
         case 18: // pwrite64
+            p_debug("sys", "pwrite64(fd=%d buf=%p len=%zu off=%llu)", (int)arg1, (const void*)arg2, (size_t)arg3, (unsigned long long)arg4);
             regs->rax = (uint64_t)sys_pwrite((int)arg1, (const void*)arg2, (size_t)arg3, arg4);
             return (uint64_t)regs;
         case 257: // openat
+            p_debug("sys", "openat(dirfd=%d path=%p flags=%d mode=%d)", (int)arg1, (const char*)arg2, (int)arg3, (uint32_t)arg4);
             regs->rax = (uint64_t)sys_openat((int)arg1, (const char*)arg2, (int)arg3, (uint32_t)arg4);
             return (uint64_t)regs;
         case 262: { // newfstatat
+            p_debug("sys", "newfstatat(dirfd=%d path=%p stat=%p flags=%d)", (int)arg1, (const char*)arg2, (struct stat*)arg3, (int)arg4);
             if (!arg3 || !user_range_ok((void*)arg3, sizeof(struct stat))) {
                 regs->rax = (uint64_t)-EFAULT;
                 return (uint64_t)regs;
@@ -1560,24 +1629,31 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)sys_stat((const char*)arg1, (struct stat*)arg2);
             return (uint64_t)regs;
         case 5: // fstat
+            p_debug("sys", "fstat(fd=%d stat=%p)", (int)arg1, (struct stat*)arg2);
             regs->rax = (uint64_t)sys_fstat((int)arg1, (struct stat*)arg2);
             return (uint64_t)regs;
         case 6: // lstat
+            p_debug("sys", "lstat(path=%p stat=%p)", (const char*)arg1, (struct stat*)arg2);
             regs->rax = (uint64_t)sys_lstat((const char*)arg1, (struct stat*)arg2);
             return (uint64_t)regs;
         case 9: // mmap
+            p_debug("sys", "mmap(addr=%p len=%zu prot=%d flags=%d fd=%d off=%llu)",
+                (void*)arg1, (size_t)arg2, (int)arg3, (int)arg4, (int)arg5, (unsigned long long)arg6);
             regs->rax = (uint64_t)sys_mmap((void*)arg1, (size_t)arg2, (int)arg3, (int)arg4, (int)arg5, arg6);
             return (uint64_t)regs;
         case 12: // brk
+            p_debug("sys", "brk(addr=%p)", (void*)arg1);
             regs->rax = (uint64_t)sys_brk((void*)arg1);
             return (uint64_t)regs;
         case 15: // sys_sigreturn
             regs->rax = (uint64_t)sys_sigreturn(regs);
             return (uint64_t)regs;
         case 16: // ioctl
+            p_debug("sys", "ioctl(fd=%d request=%lu argp=%p)", (int)arg1, (unsigned long)arg2, (void*)arg3);
             regs->rax = (uint64_t)sys_ioctl((int)arg1, (unsigned long)arg2, (void*)arg3);
             return (uint64_t)regs;
 	case 158: // arch_prctl
+            p_debug("sys", "arch_prctl(code=%d addr=%lu)", (int)arg1, (unsigned long)arg2);
             regs->rax = (uint64_t)sys_arch_prctl((int)arg1, (unsigned long)arg2);
             return (uint64_t)regs;
 	case 205:
@@ -1614,6 +1690,48 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)total_written;
             return (uint64_t)regs;
 	}
+        case 56: { // clone(flags, stack, parent_tid, child_tid, tls)
+            p_debug("sys", "clone(flags=%lx stack=%p ptid=%p ctid=%p tls=%lx)",
+                (unsigned long)arg1, (void*)arg2, (int*)arg3, (int*)arg4, (unsigned long)arg5);
+            unsigned long flags = (unsigned long)arg1;
+            void* child_stack = (void*)arg2;
+            int* parent_tid = (int*)arg3;
+            int* child_tid = (int*)arg4;
+            unsigned long tls = (unsigned long)arg5;
+
+            extern process_t* clone_process(process_t* src, registers_t* regs);
+            process_t* child = clone_process(current_process, regs);
+            if (!child) {
+                regs->rax = (uint64_t)-EAGAIN;
+                return (uint64_t)regs;
+            }
+
+            /* If the caller provided a stack, the child starts on it */
+            if (child_stack)
+                child->context.rsp = (uintptr_t)child_stack;
+
+            /* Store TLS base for the child */
+            child->tls_base = tls;
+
+            /* CLONE_PARENT_SETTID: write child's pid into parent's address space */
+            if (parent_tid) {
+                if (takeout(parent_tid, &child->pid, sizeof(int)) < 0) {
+                    /* non-fatal; continue anyway */
+                }
+            }
+
+            /* CLONE_CHILD_SETTID with CLONE_VM: shared address space, write now */
+            if (child_tid && (flags & 0x00000100)) { /* CLONE_VM */
+                if (takeout(child_tid, &child->pid, sizeof(int)) < 0) {
+                    /* non-fatal */
+                }
+            }
+
+            /* Parent gets child's pid; child gets 0 (set by clone_process) */
+            regs->rax = (uint64_t)child->pid;
+            child->context.rax = 0;
+            return (uint64_t)regs;
+        }
         case 57: // fork
         case 58: // vfork
             regs->rax = (uint64_t)sys_fork(regs);
@@ -1631,6 +1749,7 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         }
         case 21: // access
+            p_debug("sys", "access(path=%p mode=%d)", (const char*)arg1, (int)arg2);
             regs->rax = (uint64_t)k_faccessat(AT_FDCWD, (const char*)arg1, (int)arg2, 0);
             return (uint64_t)regs;
         case 76: { // truncate
@@ -1671,25 +1790,31 @@ uint64_t syscall_handler(registers_t* regs) {
         case 89: // readlink
             regs->rax = (uint64_t)k_readlinkat(AT_FDCWD, (const char*)arg1, (char*)arg2, (size_t)arg3);
             return (uint64_t)regs;
-        case 90: // rename
+        case 82: // rename
             regs->rax = (uint64_t)k_renameat(AT_FDCWD, (const char*)arg1, AT_FDCWD, (const char*)arg2);
             return (uint64_t)regs;
-        case 91: // chmod
+        case 90: // chmod
             regs->rax = (uint64_t)k_fchmodat(AT_FDCWD, (const char*)arg1, (uint32_t)arg2, 0);
             return (uint64_t)regs;
-        case 92: { // fchmod
+        case 91: { // fchmod
             if (!current_process || (int)arg1 < 0 || (int)arg1 >= MAX_FILES ||
                 !current_process->files[(int)arg1] || !current_process->files[(int)arg1]->node) {
                 regs->rax = (uint64_t)-EBADF;
             } else {
-                current_process->files[(int)arg1]->node->mode = (int)(arg2 & 0777);
+                current_process->files[(int)arg1]->node->mode = (int)(arg2 & 07777);
                 regs->rax = 0;
             }
             return (uint64_t)regs;
         }
-        case 93: case 94: case 95: // fchown, lchown, chown
+        case 92: case 93: case 94: // chown, fchown, lchown
             regs->rax = 0;
             return (uint64_t)regs;
+        case 95: { // umask
+            uint32_t old = current_process ? current_process->umask : 022;
+            if (current_process) current_process->umask = (uint32_t)arg1 & 0777;
+            regs->rax = old;
+            return (uint64_t)regs;
+        }
         case 133: case 259: // mknod, mknodat
             regs->rax = (uint64_t)-EPERM;
             return (uint64_t)regs;
@@ -1742,22 +1867,116 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)sys_mount(arg1, arg2, arg3);
             return (uint64_t)regs;
         case 318: // getrandom
+            p_debug("sys", "getrandom(buf=%p len=%zu flags=%u)", (void*)arg1, (size_t)arg2, (unsigned int)arg3);
             regs->rax = (uint64_t)sys_getrandom((void*)arg1, (size_t)arg2, (unsigned int)arg3);
             return (uint64_t)regs;
         case 7: // poll
+            p_debug("sys", "poll(fds=%p nfds=%lu timeout=%d)", (struct pollfd*)arg1, (unsigned long)arg2, (int)arg3);
             regs->rax = (uint64_t)k_poll((struct pollfd*)arg1, (unsigned long)arg2, (int)arg3);
             return (uint64_t)regs;
+        case 23: { // select(nfds, readfds, writefds, exceptfds, timeout)
+            p_debug("sys", "select(nfds=%d readfds=%p writefds=%p exceptfds=%p timeout=%p)",
+                (int)arg1, (void*)arg2, (void*)arg3, (void*)arg4, (struct timeval*)arg5);
+            int nfds = (int)arg1;
+            void *readfds = (void *)arg2;
+            void *writefds = (void *)arg3;
+            void *exceptfds = (void *)arg4;
+            struct timeval *timeout = (struct timeval *)arg5;
+
+            if (!current_process) { regs->rax = (uint64_t)-ESRCH; return (uint64_t)regs; }
+            if (nfds < 0 || nfds > MAX_FILES) { regs->rax = (uint64_t)-EINVAL; return (uint64_t)regs; }
+
+            /* Restart after being woken from sleep */
+            if (current_process->wait_reason == WAIT_SLEEP &&
+                current_process->wait_channel == (void *)&current_process->sleep_deadline) {
+                current_process->wait_reason = WAIT_NONE;
+                current_process->wait_channel = NULL;
+                current_process->sleep_deadline = 0;
+            }
+
+            extern uint64_t get_timer_ticks(void);
+
+            /* fd_set on x86_64: unsigned long fds_bits[16] = 128 bytes */
+            uint8_t kread[128] = {0}, kwrite[128] = {0}, kexcept[128] = {0};
+            struct timeval ktv = {0, 0};
+            int have_timeout = 0;
+            uint64_t deadline = 0;
+
+            if (readfds && takein(kread, readfds, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+            if (writefds && takein(kwrite, writefds, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+            if (exceptfds && takein(kexcept, exceptfds, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+            if (timeout) {
+                if (takein(&ktv, timeout, sizeof(ktv)) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+                if (ktv.tv_sec < 0 || ktv.tv_usec < 0 || ktv.tv_usec >= 1000000) { regs->rax = (uint64_t)-EINVAL; return (uint64_t)regs; }
+                have_timeout = 1;
+                deadline = get_timer_ticks() + (uint64_t)ktv.tv_sec * 1000ULL + (uint64_t)ktv.tv_usec / 1000ULL;
+            }
+
+            int ready = 0;
+            uint8_t rout[128] = {0}, wout[128] = {0}, eout[128] = {0};
+
+            for (int elapsed = 0; ; elapsed++) {
+                ready = 0;
+                memset(rout, 0, sizeof(rout));
+                memset(wout, 0, sizeof(wout));
+                memset(eout, 0, sizeof(eout));
+
+                for (int fd = 0; fd < nfds; fd++) {
+                    if (fd >= MAX_FILES || !current_process->files[fd]) continue;
+                    vfs_file_t *f = current_process->files[fd];
+                    short rev = poll_revents(f);
+
+                    uint64_t *rbits = (uint64_t *)kread;
+                    uint64_t *wbits = (uint64_t *)kwrite;
+                    uint64_t *ebits = (uint64_t *)kexcept;
+                    int word = fd / 64;
+                    uint64_t bit = 1ULL << (fd % 64);
+
+                    if (readfds && (rbits[word] & bit) && (rev & POLLIN)) {
+                        uint64_t *routb = (uint64_t *)rout;
+                        routb[word] |= bit;
+                        ready++;
+                    }
+                    if (writefds && (wbits[word] & bit) && (rev & POLLOUT)) {
+                        uint64_t *woutb = (uint64_t *)wout;
+                        woutb[word] |= bit;
+                        ready++;
+                    }
+                    if (exceptfds && (ebits[word] & bit) && (rev & (POLLERR | POLLHUP))) {
+                        uint64_t *eoutb = (uint64_t *)eout;
+                        eoutb[word] |= bit;
+                        ready++;
+                    }
+                }
+
+                if (ready) break;
+                if (have_timeout && get_timer_ticks() >= deadline) break;
+                if (timeout && ktv.tv_sec == 0 && ktv.tv_usec == 0) break;
+
+                sleep(1);
+            }
+
+            if (readfds && takeout(readfds, rout, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+            if (writefds && takeout(writefds, wout, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+            if (exceptfds && takeout(exceptfds, eout, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+
+            regs->rax = (uint64_t)ready;
+            return (uint64_t)regs;
+        }
         case 271: // ppoll
+            p_debug("sys", "ppoll(fds=%p nfds=%lu timeout_ts=%p)", (struct pollfd*)arg1, (unsigned long)arg2, (const struct timespec*)arg3);
             regs->rax = (uint64_t)k_poll((struct pollfd*)arg1, (unsigned long)arg2,
                                          arg3 ? (int)((const int64_t*)arg3)[0] * 1000 + ((const int64_t*)arg3)[1] / 1000000 : -1);
             return (uint64_t)regs;
         case 291: { // epoll_create1
+            p_debug("sys", "epoll_create1(flags=%d)", (int)arg1);
             int flags = (int)arg1;
             (void)flags;
             if (!current_process) { regs->rax = (uint64_t)-ESRCH; return (uint64_t)regs; }
 
             struct epoll_ctx* ctx = kzalloc(sizeof(*ctx));
             if (!ctx) { regs->rax = (uint64_t)-ENOMEM; return (uint64_t)regs; }
+            ctx->owner_pid = current_process->pid;
 
             int fd = -1;
             for (int i = 0; i < MAX_FILES; i++) {
@@ -1774,6 +1993,7 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         }
         case 233: { // epoll_ctl
+            p_debug("sys", "epoll_ctl(epfd=%d op=%d fd=%d event=%p)", (int)arg1, (int)arg2, (int)arg3, (struct epoll_event*)arg4);
             int epfd = (int)arg1;
             int op = (int)arg2;
             int fd = (int)arg3;
@@ -1792,6 +2012,7 @@ uint64_t syscall_handler(registers_t* regs) {
                     if (!ctx->watches[i].active) {
                         ctx->watches[i].fd = fd;
                         ctx->watches[i].events = ev.events;
+                        ctx->watches[i].data = (uint64_t)ev.data;
                         ctx->watches[i].active = true;
                         ctx->watch_count++;
                         regs->rax = 0;
@@ -1817,6 +2038,7 @@ uint64_t syscall_handler(registers_t* regs) {
                 for (int i = 0; i < MAX_EPOLL_WATCH; i++) {
                     if (ctx->watches[i].active && ctx->watches[i].fd == fd) {
                         ctx->watches[i].events = ev.events;
+                        ctx->watches[i].data = (uint64_t)ev.data;
                         found = true;
                         break;
                     }
@@ -1828,6 +2050,7 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         }
         case 232: { // epoll_wait
+            p_debug("sys", "epoll_wait(epfd=%d events=%p maxevents=%d timeout=%d)", (int)arg1, (struct epoll_event*)arg2, (int)arg3, (int)arg4);
             int epfd = (int)arg1;
             struct epoll_event* events = (struct epoll_event*)arg2;
             int maxevents = (int)arg3;
@@ -1849,7 +2072,7 @@ uint64_t syscall_handler(registers_t* regs) {
                     if (rev) {
                         struct epoll_event ev;
                         ev.events = rev;
-                        ev.data = fd;
+                        ev.data = (int64_t)ctx->watches[i].data;
                         if (takeout(&events[ready], &ev, sizeof(ev)) < 0) {
                             regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs;
                         }
@@ -1863,6 +2086,7 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         }
         case 281: { // epoll_pwait
+            p_debug("sys", "epoll_pwait(epfd=%d events=%p maxevents=%d timeout=%d)", (int)arg1, (struct epoll_event*)arg2, (int)arg3, (int)arg4);
             int epfd = (int)arg1;
             struct epoll_event* events = (struct epoll_event*)arg2;
             int maxevents = (int)arg3;
@@ -1885,7 +2109,7 @@ uint64_t syscall_handler(registers_t* regs) {
                     if (rev) {
                         struct epoll_event ev;
                         ev.events = rev;
-                        ev.data = fd;
+                        ev.data = (int64_t)ctx->watches[i].data;
                         if (takeout(&events[ready], &ev, sizeof(ev)) < 0) {
                             regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs;
                         }
@@ -1902,6 +2126,7 @@ uint64_t syscall_handler(registers_t* regs) {
             int domain = (int)arg1;
             int type = (int)arg2;
             int protocol = (int)arg3;
+            p_debug("sys", "socket(domain=%d type=%d protocol=%d)", domain, type, protocol);
             if (!current_process) { regs->rax = (uint64_t)-ESRCH; return (uint64_t)regs; }
 
             struct socket* sock = NULL;
@@ -1917,50 +2142,45 @@ uint64_t syscall_handler(registers_t* regs) {
             vfs_file_t* file = kzalloc(sizeof(*file));
             if (!file) { sock_release(sock); regs->rax = (uint64_t)-ENOMEM; return (uint64_t)regs; }
             file->flags = O_RDWR;
+            if (type & SOCK_CLOEXEC) file->fd_flags = FD_CLOEXEC;
             file->socket = sock;
             current_process->files[fd] = file;
             regs->rax = (uint64_t)fd;
-            return (uint64_t)regs;
-        }
-        case 49: { // bind
-            int sockfd = (int)arg1;
-            const void* addr = (const void*)arg2;
-            int addrlen = (int)arg3;
-            if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
-                regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
-            }
-            vfs_file_t* file = current_process->files[sockfd];
-            if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
-            regs->rax = (uint64_t)sock_bind(file->socket, addr, addrlen);
+            p_debug("sys", "socket -> fd=%d", fd);
             return (uint64_t)regs;
         }
         case 50: { // listen
             int sockfd = (int)arg1;
             int backlog = (int)arg2;
+            p_debug("sys", "listen(fd=%d backlog=%d pid=%d)", sockfd, backlog, current_process ? current_process->pid : 0);
             if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
                 regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
             }
             vfs_file_t* file = current_process->files[sockfd];
             if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
             regs->rax = (uint64_t)sock_listen(file->socket, backlog);
+            p_debug("sys", "listen -> %ld pid=%d", (long)regs->rax, current_process ? current_process->pid : 0);
             return (uint64_t)regs;
         }
         case 42: { // connect
             int sockfd = (int)arg1;
             const void* addr = (const void*)arg2;
             int addrlen = (int)arg3;
+            p_debug("sys", "connect(sockfd=%d addr=%p addrlen=%d)", sockfd, addr, addrlen);
             if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
                 regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
             }
             vfs_file_t* file = current_process->files[sockfd];
             if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
             regs->rax = (uint64_t)sock_connect(file->socket, addr, addrlen);
+            p_debug("sys", "connect -> %ld", (long)regs->rax);
             return (uint64_t)regs;
         }
         case 43: { // accept
             int sockfd = (int)arg1;
             void* addr = (void*)arg2;
             int* addrlen = (int*)arg3;
+            p_debug("sys", "accept(fd=%d addr=%p addrlen=%p pid=%d)", sockfd, addr, addrlen, current_process ? current_process->pid : 0);
             if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
                 regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
             }
@@ -1969,6 +2189,7 @@ uint64_t syscall_handler(registers_t* regs) {
 
             struct socket* newsock = NULL;
             int ret = sock_accept(file->socket, &newsock);
+            p_debug("sys", "accept -> fd=%d ret=%d pid=%d", ret >= 0 ? ret : -1, ret, current_process ? current_process->pid : 0);
             if (ret < 0) { regs->rax = (uint64_t)ret; return (uint64_t)regs; }
 
             int nfd = -1;
@@ -1983,6 +2204,20 @@ uint64_t syscall_handler(registers_t* regs) {
             nfile->socket = newsock;
             current_process->files[nfd] = nfile;
             regs->rax = (uint64_t)nfd;
+            return (uint64_t)regs;
+        }
+        case 49: { // bind
+            int sockfd = (int)arg1;
+            const struct sockaddr* addr = (const struct sockaddr*)arg2;
+            int addrlen = (int)arg3;
+            p_debug("sys", "bind(fd=%d addr=%p addrlen=%d pid=%d)", sockfd, addr, addrlen, current_process ? current_process->pid : 0);
+            if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
+                regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
+            }
+            vfs_file_t* file = current_process->files[sockfd];
+            if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
+            regs->rax = (uint64_t)sock_bind(file->socket, addr, addrlen);
+            p_debug("sys", "bind -> %ld pid=%d", (long)regs->rax, current_process ? current_process->pid : 0);
             return (uint64_t)regs;
         }
         case 39: // getpid
@@ -2047,6 +2282,7 @@ uint64_t syscall_handler(registers_t* regs) {
 	    regs->rax = k_dup2((int)arg1, (int)arg2, (int)arg3 & O_CLOEXEC);
 	    return (uint64_t)regs;
 	case 72: // fcntl
+            p_debug("sys", "fcntl(fd=%d cmd=%d arg=%ld)", (int)arg1, (int)arg2, (long)arg3);
 	    regs->rax = (uint64_t)sys_fcntl((int)arg1, (int)arg2, (long)arg3);
 	    return (uint64_t)regs;
 	case 80: { // chdir
@@ -2125,6 +2361,10 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         }
 	case 102: case 104: case 107: case 108: // getuid/euid/gid/egid
+	    regs->rax = 0;
+	    return (uint64_t)regs;
+	case 105: case 106: case 117: case 118: case 119: case 120: case 122: case 123:
+	    // setuid/setgid/resuid/resgid/fsuid/fsgid: single-uid guest
 	    regs->rax = 0;
 	    return (uint64_t)regs;
 	case 186: // gettid
@@ -2221,6 +2461,189 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = 0;
             return (uint64_t)regs;
 
+        case 48: // sync / signalfd4 (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 55: // clone3 / other (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 229: // clone3 / other (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 40: // fcntl (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 54: // clone3 / other (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 202: // futex (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 251: // io_getevents (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 252: // io_submit (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 253: // io_cancel (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 254: // io_destroy (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 255: // io_setup (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 256: // io_setup (alt) (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 331: // io_pgetevents (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 287: { // sendfile(out_fd, in_fd, *offset, count)
+            int out_fd = (int)arg1;
+            int in_fd = (int)arg2;
+            off_t* offset = (off_t*)arg3;
+            size_t count = (size_t)arg4;
+            if (!current_process || out_fd < 0 || out_fd >= MAX_FILES || in_fd < 0 || in_fd >= MAX_FILES) {
+                regs->rax = (uint64_t)-EBADF;
+                return (uint64_t)regs;
+            }
+            vfs_file_t* out_file = current_process->files[out_fd];
+            vfs_file_t* in_file = current_process->files[in_fd];
+            if (!out_file || !in_file) {
+                regs->rax = (uint64_t)-EBADF;
+                return (uint64_t)regs;
+            }
+            if (!(out_file->flags & O_WRONLY) && !(out_file->flags & O_RDWR)) {
+                regs->rax = (uint64_t)-EBADF;
+                return (uint64_t)regs;
+            }
+            if (!(in_file->flags & O_RDONLY) && !(in_file->flags & O_RDWR)) {
+                regs->rax = (uint64_t)-EBADF;
+                return (uint64_t)regs;
+            }
+            if (!out_file->node || !out_file->node->ops || !out_file->node->ops->write) {
+                regs->rax = (uint64_t)-EBADF;
+                return (uint64_t)regs;
+            }
+            if (!in_file->node || !in_file->node->ops || !in_file->node->ops->read) {
+                regs->rax = (uint64_t)-EBADF;
+                return (uint64_t)regs;
+            }
+
+            uint8_t kbuf[UIO_BUFSZ];
+            size_t total = 0;
+            off_t local_offset = offset ? *offset : 0;
+            while (total < count) {
+                size_t chunk = count - total;
+                if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+                long n = in_file->node->ops->read(in_file->node, kbuf, chunk, local_offset);
+                if (n <= 0) break;
+                long w = out_file->node->ops->write(out_file->node, kbuf, (size_t)n, out_file->pos);
+                if (w < 0) break;
+                total += (size_t)w;
+                local_offset += w;
+                out_file->pos += (size_t)w;
+            }
+            if (offset) *offset = local_offset;
+            regs->rax = total ? (uint64_t)total : (uint64_t)-EIO;
+            return (uint64_t)regs;
+        }
+        case 101: { // ptrace(request, pid, addr, data)
+            long request = (long)arg1;
+            pid_t pid = (pid_t)arg2;
+            void* addr = (void*)arg3;
+            void* data = (void*)arg4;
+
+            if (!current_process) {
+                regs->rax = (uint64_t)-ESRCH;
+                return (uint64_t)regs;
+            }
+
+            if (request == 0) { // PTRACE_TRACEME
+                current_process->ptrace_parent = current_process->parent_pid;
+                current_process->syscall_trace = false;
+                regs->rax = 0;
+                return (uint64_t)regs;
+            }
+
+            process_t* target = NULL;
+            for (int i = 0; i < MAX_PROCESSES; i++) {
+                if (processes[i] && processes[i]->pid == (uint64_t)pid) {
+                    target = processes[i];
+                    break;
+                }
+            }
+            if (!target) {
+                regs->rax = (uint64_t)-ESRCH;
+                return (uint64_t)regs;
+            }
+
+            if (request == 1 || request == 2) { // PTRACE_PEEKTEXT / PTRACE_PEEKDATA
+                uint64_t val;
+                if (takein(&val, addr, sizeof(val)) < 0) {
+                    regs->rax = (uint64_t)-EFAULT;
+                    return (uint64_t)regs;
+                }
+                if (takeout(data, &val, sizeof(val)) < 0) {
+                    regs->rax = (uint64_t)-EFAULT;
+                    return (uint64_t)regs;
+                }
+                regs->rax = 0;
+                return (uint64_t)regs;
+            }
+
+            if (request == 12) { // PTRACE_GETREGS
+                if (takeout(data, &target->context, sizeof(target->context)) < 0) {
+                    regs->rax = (uint64_t)-EFAULT;
+                    return (uint64_t)regs;
+                }
+                regs->rax = 0;
+                return (uint64_t)regs;
+            }
+
+            if (request == 7 || request == 16) { // PTRACE_CONT (and legacy alias)
+                target->syscall_trace = false;
+                target->state = TASK_RUNNING;
+                regs->rax = 0;
+                return (uint64_t)regs;
+            }
+
+            if (request == 24) { // PTRACE_SYSCALL
+                target->syscall_trace = true;
+		target->in_syscall_entry = false;
+                target->state = TASK_RUNNING;
+		target->wait_reason = WAIT_NONE;
+                regs->rax = 0;
+                return (uint64_t)regs;
+            }
+
+            if (request == 17) { // PTRACE_DETACH
+                target->ptrace_parent = 0;
+                target->syscall_trace = false;
+                target->state = TASK_RUNNING;
+                regs->rax = 0;
+                return (uint64_t)regs;
+            }
+
+            if (request == 0x4200) { // PTRACE_SETOPTIONS
+                regs->rax = 0;
+                return (uint64_t)regs;
+            }
+
+            regs->rax = (uint64_t)-ENOSYS;
+            return (uint64_t)regs;
+        }
+            return (uint64_t)regs;
+        case 141: // getpgid (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
+        case 157: // prctl (stub)
+            regs->rax = 0;
+        case 275: // set_robust_list (stub)
+            regs->rax = 0;
+            return (uint64_t)regs;
 	case ZNU_SYS_zipc: { // zipc (znu): native IPC (see Documentation/ipc.md)
             long r = zipc_syscall(regs, arg1, arg2, arg3, arg4, arg5);
             if (r == ZIPC_BLOCK)
@@ -2322,7 +2745,10 @@ uint64_t syscall_handler(registers_t* regs) {
     	    return (uint64_t)regs;
 
         default:
-	    p_warn("sys", "unsupported syscall: %ld", (long)num);
+	    p_warn("sys", "unsupported syscall: %ld pid=%d rip=0x%lx arg1=0x%lx arg2=0x%lx arg3=0x%lx",
+	           (long)num, current_process ? current_process->pid : -1,
+	           (unsigned long)regs->rip, (unsigned long)regs->rdi,
+	           (unsigned long)regs->rsi, (unsigned long)regs->rdx);
             regs->rax = (uint64_t)-ENOSYS;
             return (uint64_t)regs;
     }

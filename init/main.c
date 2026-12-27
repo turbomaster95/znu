@@ -283,17 +283,37 @@ void cmd_cat(const char *path) {
         return;
     }
 
-    char buf[512];
-
-    int n;
-
-    while ((n = sys_read(fd, buf, sizeof(buf) - 1)) > 0) {
-        buf[n] = '\0';
-        printf("%s", buf);
+    /* Dynamically sized buffer so files of any size are printed in full. */
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        printf("cat: out of memory\n");
+        sys_close(fd);
+        return;
     }
 
+    int n;
+    while ((n = sys_read(fd, buf + len, cap - len - 1)) > 0) {
+        len += (size_t)n;
+        if (len + 1 >= cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) {
+                printf("cat: out of memory\n");
+                free(buf);
+                sys_close(fd);
+                return;
+            }
+            buf = nb;
+        }
+    }
+
+    buf[len] = '\0';
+    printf("%s", buf);
     printf("\n");
 
+    free(buf);
     sys_close(fd);
 }
 

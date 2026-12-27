@@ -31,6 +31,7 @@ typedef enum {
     TASK_READY,
     TASK_SLEEPING,
     TASK_WAITING,
+    TASK_STOPPED,
     TASK_ZOMBIE
 } task_state_t;
 
@@ -46,7 +47,8 @@ typedef enum {
     WAIT_CHILD,
     WAIT_TTY,
     WAIT_IPC,
-    WAIT_SLEEP
+    WAIT_SLEEP,
+    WAIT_PTRACE
 } process_wait_reason_t;
 
 #define MAX_PROCESSES 64
@@ -109,6 +111,13 @@ typedef struct process {
 
     uint64_t exec_flags;     // JO_F_* for .jo images (JO_F_SERVER = may register system ports, e.g. "elfd"), 0 for ELF
     struct zipc_proc *ipc;   // IPC handle table + restart state
+
+    /* ptrace support */
+    uint64_t ptrace_parent;   // PID of tracer process (0 = not traced)
+    uint32_t ptrace_flags;    // ptrace state flags
+    bool syscall_trace;       // whether to trace syscalls
+    bool in_syscall_entry;
+    int64_t syscall_nr;
 } process_t;
 
 extern process_t* processes[MAX_PROCESSES];

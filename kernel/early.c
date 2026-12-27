@@ -101,9 +101,6 @@ struct limine_module_response *mod_res = NULL;
 
 volatile bool screen_lock = false;
 
-void lock_screen(void) { screen_lock = true; }
-void unlock_screen(void) { screen_lock = false; }
-
 uint8_t* framebuffer_addr;
 size_t framebuffer_size;
 
@@ -181,7 +178,7 @@ void earlykmain(void) {
         parse_cmdline(cmdline_request.response->cmdline);
     }
     if (efi_st_request.response == NULL) {
-        p_warn("kernel", "Not running on an EFI system.");
+        p_info("kernel", "Not running on an EFI system.");
         running_efi = false;
     } else {
         p_info("kernel", "Running on an EFI system!");

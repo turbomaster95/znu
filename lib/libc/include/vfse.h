@@ -80,6 +80,8 @@ struct vfse_pipe {
     size_t write_pos;
     bool read_closed;
     bool write_closed;
+    int read_refs;
+    int write_refs;
     int ref_count;
     semaphore_t data_sem;    // count = 1 when data is available
     semaphore_t space_sem;   // count = 1 when space is available

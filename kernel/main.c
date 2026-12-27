@@ -165,6 +165,12 @@ void kmain(void) {
     vfs_node_t* tmp_node = vfs_path_to_node("/tmp");
     if (tmp_node) tmp_node->mode = 0777;
 
+    /* Create /tmp/.X11-unix with sticky bit for Xorg socket directory */
+    if (tmp_node) {
+        vfs_node_t* x11unix_node = vfs_path_to_node("/tmp/.X11-unix");
+        if (!x11unix_node) vfs_mkdir_node(tmp_node, ".X11-unix", 01777);
+    }
+
     /* Create /var/log directory */
     vfs_node_t* var_node = vfs_path_to_node("/var");
     if (var_node) {

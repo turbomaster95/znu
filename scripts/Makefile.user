@@ -62,6 +62,7 @@ USER_CFLAGS := \
 	-ffreestanding -nostdinc $(USER_SYSTEM_INCLUDE) \
 	-I$(srctree)/lib/ulibc/include \
 	-I$(srctree)/lib/ulibc/third-party/zline \
+	-I$(srctree)/include \
 	$(USER_ARCH_CFLAGS) $(USER_EXTRA_CFLAGS)
 
 USER_LDFLAGS := -static -nostdlib -z noexecstack

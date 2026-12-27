@@ -363,7 +363,11 @@ vfs_file_t* dup_file(vfs_file_t* src) {
     if (!new_file) return NULL;
     
     memcpy(new_file, src, sizeof(vfs_file_t));
-    if (src->pipe) src->pipe->ref_count++;
+    if (src->pipe) {
+        src->pipe->ref_count++;
+        if ((src->flags & 3) == 0) src->pipe->read_refs++;
+        else src->pipe->write_refs++;
+    }
     return new_file;
 }
 
@@ -373,7 +377,7 @@ int vfs_create_node_at(vfs_node_t* parent, const char* name, uint32_t mode) {
     if (parent->ops && parent->ops->create) {
         vfs_node_t* node = parent->ops->create(parent, name, VFS_FILE);
         if (!node) return -ENOMEM;
-        node->mode = mode & 0777;
+        node->mode = mode & 07777;
         return 0;
     }
     return -EROFS;
@@ -385,7 +389,7 @@ int vfs_mkdir_node(vfs_node_t* parent, const char* name, uint32_t mode) {
     if (parent->ops && parent->ops->create) {
         vfs_node_t* node = parent->ops->create(parent, name, VFS_DIRECTORY);
         if (!node) return -ENOMEM;
-        node->mode = mode & 0777;
+        node->mode = mode & 07777;
         return 0;
     }
     return -EROFS;

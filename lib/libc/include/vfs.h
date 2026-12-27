@@ -9,6 +9,7 @@
 #define VFS_DIRECTORY 2
 #define VFS_DEVICE    3
 #define VFS_SYMLINK   4
+#define VFS_SOCKET    5
 
 // Forward declaration
 struct vfs_node;

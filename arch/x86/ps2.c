@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <input.h>
+#include <x86.h>
 
 static void ps2_wait_input(void) {
     while (inb(0x64) & 2);
@@ -27,8 +28,9 @@ void ps2_init(void) {
     ps2_wait_output();
     uint8_t config = inb(0x60);
 
-    // Enable IRQ1 + translation
+    // Enable IRQ1 + IRQ2 (mouse) + translation
     config |= (1 << 0);
+    config |= (1 << 1);
     config |= (1 << 6);
 
     // Write config back
@@ -53,6 +55,10 @@ void ps2_init(void) {
     p_debug("ps2", "Enable scanning ACK=0x%x", ack);
 
     p_info("ps2", "Initialized PS/2");
+
+    /* Initialize PS/2 mouse and enable data reporting */
+    ps2_mouse_init();
+    p_info("ps2", "PS/2 mouse initialized");
 }
 
 static void ps2_wait_write(void) {

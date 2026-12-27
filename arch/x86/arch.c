@@ -132,7 +132,11 @@ void arch_main_init(void) {
 
     arch_disable_interrupts();
     pit_init(1000);
-    outb(0x21, 0xFD);
+    /* Unmask IRQ1 (keyboard) + IRQ2 (cascade to slave PIC for mouse IRQ12).
+       ~(0x02 | 0x04) = 0xF9: bit1=0 keyboard, bit2=0 cascade, IRQ0 stays masked. */
+    outb(0x21, 0xF9);
+    /* Unmask slave PIC IRQ12 (PS/2 mouse): ~(1 << 4) = 0xEF. */
+    outb(0xA1, 0xEF);
     arch_enable_interrupts();
 
     p_debug("lapic", "Starting LAPIC periodic timer...");

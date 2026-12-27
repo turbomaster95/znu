@@ -2,6 +2,7 @@
 #include <string.h>
 #include <regs.h>
 #include <znu/uaccess.h>
+#include <fault.h>
 
 void kernel_signal_raise(process_t* proc, int signum) {
     if (!proc || signum <= 0 || signum >= NSIG) return;
