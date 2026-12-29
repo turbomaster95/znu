@@ -851,42 +851,52 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 }
 
 ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
-    return (ssize_t)syscall4(44, sockfd, (uint64_t)buf, len, flags);
+    return (ssize_t)syscall6(45, sockfd, (uint64_t)buf, len, flags, 0, 0);
 }
 
 ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
-    return (ssize_t)syscall4(45, sockfd, (uint64_t)buf, len, flags);
+    return (ssize_t)syscall6(44, sockfd, (uint64_t)buf, len, flags, 0, 0);
 }
 
 ssize_t recvfrom(int sockfd, void *restrict buf, size_t len, int flags,
                  struct sockaddr *restrict src_addr, socklen_t *restrict addrlen) {
-    return (ssize_t)syscall6(46, sockfd, (uint64_t)buf, len, flags,
+    return (ssize_t)syscall6(45, sockfd, (uint64_t)buf, len, flags,
                              (uint64_t)src_addr, (uint64_t)addrlen);
 }
 
 ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
                const struct sockaddr *dest_addr, socklen_t addrlen) {
-    return (ssize_t)syscall6(47, sockfd, (uint64_t)buf, len, flags,
+    return (ssize_t)syscall6(44, sockfd, (uint64_t)buf, len, flags,
                              (uint64_t)dest_addr, addrlen);
 }
 
 ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
-    return (ssize_t)syscall3(48, sockfd, (uint64_t)msg, flags);
+    return (ssize_t)syscall3(47, sockfd, (uint64_t)msg, flags);
 }
 
 ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
-    return (ssize_t)syscall3(51, sockfd, (uint64_t)msg, flags);
-}
-
-int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen) {
-    return (int)syscall5(54, sockfd, level, optname, (uint64_t)optval, (uint64_t)optlen);
+    return (ssize_t)syscall3(46, sockfd, (uint64_t)msg, flags);
 }
 
 int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen) {
-    return (int)syscall5(55, sockfd, level, optname, (uint64_t)optval, optlen);
+    return (int)syscall5(54, sockfd, level, optname, (uint64_t)optval, optlen);
+}
+
+int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen) {
+    return (int)syscall5(55, sockfd, level, optname, (uint64_t)optval, (uint64_t)optlen);
 }
 
 int shutdown(int sockfd, int how) {
-    return (int)syscall2(56, sockfd, how);
+    return (int)syscall2(48, sockfd, how);
+}
+
+int socketpair(int domain, int type, int protocol, int sv[2]) {
+    return (int)syscall4(53, domain, type, protocol, (uint64_t)sv);
+}
+
+#include <poll.h>
+
+int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+    return (int)syscall3(7, (uint64_t)fds, nfds, timeout);
 }
 

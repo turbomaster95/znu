@@ -4,11 +4,40 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Linux-compatible fb ioctl numbers (raw values from <linux/fb.h>) */
 #define FBIOGET_VSCREENINFO 0x4600
 #define FBIOPUT_VSCREENINFO 0x4601
 #define FBIOGET_FSCREENINFO 0x4602
+#define FBIOGETCMAP         0x4604
+#define FBIOPUTCMAP         0x4605
+#define FBIOPAN_DISPLAY     0x4606
+#define FBIOGET_CON2FBMAP   0x460F
+#define FBIOPUT_CON2FBMAP   0x4610
 #define FBIOBLANK           0x4611
+#define FBIOGET_VBLANK      0x4612
+
+#define FBIOGET_SCREENSIZE  0x4620
+#define FBIOGET_BLANKMODE   0x4621
+#define FBIOGET_VIDEOMODES  0x4622
+#define FBIOLOCK_SCREEN     0x4623
+#define FBIOUNLOCK_SCREEN   0x4624
+
+#define FB_TYPE_PACKED_PIXELS 0
+#define FB_VISUAL_TRUECOLOR   2
+
+#define FB_ACTIVATE_NOW   0
+#define FB_ACTIVATE_NXTOPEN 1
+#define FB_ACTIVATE_TEST  2
+#define FB_ACTIVATE_MASK  15
+
+#define FB_VMODE_NONINTERLACED 0
+#define FB_VMODE_INTERLACED    1
+#define FB_VMODE_DOUBLE        2
+
+#define FB_BLANK_UNBLANK       0
+#define FB_BLANK_NORMAL        1
+#define FB_BLANK_VSYNC_SUSPEND 2
+#define FB_BLANK_HSYNC_SUSPEND 3
+#define FB_BLANK_POWERDOWN     4
 
 struct fb_bitfield {
     uint32_t offset;
@@ -65,5 +94,45 @@ struct fb_fix_screeninfo {
     uint16_t capabilities;
     uint16_t reserved[2];
 };
+
+struct fb_videomode {
+    uint32_t xres;
+    uint32_t yres;
+    uint32_t bits_per_pixel;
+    uint32_t refresh;
+};
+
+#ifdef __KERNEL__
+#include <vfs.h>
+
+struct fb_info;
+
+struct fb_ops {
+    int (*fb_open)(struct fb_info* info);
+    int (*fb_release)(struct fb_info* info);
+    int (*fb_check_var)(struct fb_var_screeninfo* var, struct fb_info* info);
+    int (*fb_set_par)(struct fb_info* info);
+    int (*fb_pan_display)(struct fb_var_screeninfo* var, struct fb_info* info);
+    int (*fb_blank)(int blank, struct fb_info* info);
+    int (*fb_mmap)(struct fb_info* info, uint64_t offset, size_t len, vfs_mapping_t* out);
+};
+
+struct fb_info {
+    char id[16];
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
+    const struct fb_ops* fbops;
+    uint8_t* screen_base;
+    size_t screen_size;
+    void* par;
+    int blanked;
+    int open_count;
+};
+
+int register_framebuffer(struct fb_info* info);
+void fbdev_init(void);
+struct fb_info* fbdev_info(void);
+
+#endif
 
 #endif

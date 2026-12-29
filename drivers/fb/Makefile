@@ -1,1 +1,1 @@
-obj-y += virt/
+obj-y += virt/ fbmem.o

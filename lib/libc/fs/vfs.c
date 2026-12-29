@@ -363,6 +363,10 @@ vfs_file_t* dup_file(vfs_file_t* src) {
     if (!new_file) return NULL;
     
     memcpy(new_file, src, sizeof(vfs_file_t));
+    if (src->socket) {
+        extern void sock_hold(struct socket* sock);
+        sock_hold(src->socket);
+    }
     if (src->pipe) {
         src->pipe->ref_count++;
         if ((src->flags & 3) == 0) src->pipe->read_refs++;

@@ -193,14 +193,8 @@ static void process_close_files(process_t* proc) {
             continue;
 
         struct socket* sock = proc->files[i]->socket;
-        if (sock) {
-            if (sock->peer) {
-                spinlock_acquire(&sock->peer->lock);
-                sock->peer->peer = NULL;
-                spinlock_release(&sock->peer->lock);
-            }
+        if (sock)
             sock_release(sock);
-        }
 
         kfree(proc->files[i]);
         proc->files[i] = NULL;
@@ -224,12 +218,12 @@ static void process_destroy(process_t* proc) {
     process_close_files(proc);
 
     if (proc->kstack_top) {
-        uintptr_t stack_base = proc->kstack_top - 32768;
+        uintptr_t stack_base = proc->kstack_top - 65536;
         kfree((void*)stack_base);
         proc->kstack_top = 0;
     }
 
-    if (proc->pml4 && !proc->is_kthread) {
+    if (proc->pml4 && !proc->is_kthread && !proc->shares_vm) {
         vmm_free_user_pages(proc->pml4);
         proc->pml4 = NULL;
     }
@@ -289,12 +283,12 @@ void init_scheduler(void) {
     idle_process->is_kthread = true;
     idle_process->pml4 = vmm_get_kernel_pml4();
 
-    void* kstack = kmalloc(32768);
+    void* kstack = kmalloc(65536);
 
     if (!kstack)
         panic("unable to allocate idle process stack");
 
-    idle_process->kstack_top = (uintptr_t)kstack + 32768;
+    idle_process->kstack_top = (uintptr_t)kstack + 65536;
 
     memset(&idle_process->context, 0, sizeof(registers_t));
 
@@ -529,7 +523,7 @@ registers_t* do_exit_fault(int signo) {
     return exit_current(128 + signo);
 }
 
-process_t* clone_process(process_t* src, registers_t* regs) {
+process_t* clone_process(process_t* src, registers_t* regs, unsigned long clone_flags) {
     if (!src || !regs)
         return NULL;
 
@@ -580,14 +574,19 @@ process_t* clone_process(process_t* src, registers_t* regs) {
     strcpy(dst->cwd, src->cwd[0] ? src->cwd : "/");
     dst->umask = src->umask;
 
-    dst->pml4 = vmm_clone_pml4(src->pml4);
+    if (clone_flags & 0x100) {
+        dst->pml4 = src->pml4;
+        dst->shares_vm = 1;
+    } else {
+        dst->pml4 = vmm_clone_pml4(src->pml4);
+    }
 
     if (!dst->pml4) {
         kfree(dst);
         return NULL;
     }
 
-    void* kstack = kmalloc(32768);
+    void* kstack = kmalloc(65536);
 
     if (!kstack) {
         vmm_free_user_pages(dst->pml4);
@@ -596,7 +595,7 @@ process_t* clone_process(process_t* src, registers_t* regs) {
         return NULL;
     }
 
-    dst->kstack_top = (uintptr_t)kstack + 32768;
+    dst->kstack_top = (uintptr_t)kstack + 65536;
 
     memcpy(&dst->context, regs, sizeof(registers_t));
 
@@ -622,8 +621,10 @@ process_t* clone_process(process_t* src, registers_t* regs) {
             }
 
             kfree(kstack);
-            vmm_free_user_pages(dst->pml4);
-            kfree(dst->pml4);
+            if (!dst->shares_vm) {
+                vmm_free_user_pages(dst->pml4);
+                kfree(dst->pml4);
+            }
             kfree(dst);
             return NULL;
         }
@@ -638,8 +639,10 @@ process_t* clone_process(process_t* src, registers_t* regs) {
         }
 
         kfree(kstack);
-        vmm_free_user_pages(dst->pml4);
-        kfree(dst->pml4);
+        if (!dst->shares_vm) {
+            vmm_free_user_pages(dst->pml4);
+            kfree(dst->pml4);
+        }
         kfree(dst);
         return NULL;
     }

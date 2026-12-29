@@ -223,7 +223,7 @@ long sys_read(int fd, void* buf, size_t count) {
     }
 
     if (file->socket) {
-        return sock_recv(file->socket, buf, count, 0);
+        return sock_io(file->socket, (void*)buf, count, false, (file->flags & O_NONBLOCK) != 0);
     }
 
     if (!file->node || !file->node->ops || !file->node->ops->read)
@@ -297,7 +297,7 @@ long sys_write(int fd, const void* buf, size_t count) {
     }
 
     if (file->socket) {
-        return sock_send(file->socket, buf, count, 0);
+        return sock_io(file->socket, (void*)buf, count, true, (file->flags & O_NONBLOCK) != 0);
     }
 
     if (!file->node || !file->node->ops || !file->node->ops->write)
@@ -392,13 +392,7 @@ int sys_close(int fd) {
     }
 
     if (file->socket) {
-        struct socket* s = file->socket;
-        if (s->peer) {
-            spinlock_acquire(&s->peer->lock);
-            s->peer->peer = NULL;
-            spinlock_release(&s->peer->lock);
-        }
-        sock_release(s);
+        sock_release(file->socket);
     }
 
     if (epoll_ctxs[fd] && current_process && epoll_ctxs[fd]->owner_pid == current_process->pid) {
@@ -629,13 +623,13 @@ static short poll_revents(vfs_file_t* f) {
         return r;
     }
     if (f->socket) {
-        bool readable = false, writable = false;
-        sock_poll(f->socket, &readable, &writable);
+        unsigned int mask = sock_poll(f->socket);
         short r = 0;
-        if (readable) r |= POLLIN;
-        if (writable) r |= POLLOUT;
-        if (f->socket->state == SS_DISCONNECTING || !f->socket->peer)
-            r |= POLLHUP;
+        if (mask & EPOLLIN) r |= POLLIN;
+        if (mask & EPOLLOUT) r |= POLLOUT;
+        if (mask & EPOLLERR) r |= POLLERR;
+        if (mask & EPOLLHUP) r |= POLLHUP;
+        if (mask & EPOLLRDHUP) r |= POLLHUP;
         return r;
     }
     if (!f->node) return POLLNVAL;
@@ -1183,8 +1177,8 @@ long sys_fork(registers_t* regs) {
     if (!current_process) return -1;
 
 
-    extern process_t* clone_process(process_t* src, registers_t* regs);
-    process_t* child = clone_process(current_process, regs);
+    extern process_t* clone_process(process_t* src, registers_t* regs, unsigned long clone_flags);
+    process_t* child = clone_process(current_process, regs, 0);
 
     if (!child) {
         debugerr("[sys_fork] clone_process returned NULL!");
@@ -1473,11 +1467,6 @@ long sys_arch_prctl(int code, unsigned long addr) {
     return -22; 
 }
 
-struct iovec {
-    void  *iov_base;     // Starting address
-    size_t iov_len;      // Number of bytes to transfer
-};
-
 struct zfilt_result {
     int status_code;
     size_t processed_bytes;
@@ -1614,7 +1603,7 @@ uint64_t syscall_handler(registers_t* regs) {
                     return (uint64_t)regs;
                 }
                 if (kiov.iov_len == 0) continue;
-                long ret = sys_read(fd, kiov.iov_base, kiov.iov_len);
+                long ret = sys_read(fd, (void*)kiov.iov_base, kiov.iov_len);
                 if (ret < 0) {
                     regs->rax = total ? (uint64_t)total : (uint64_t)ret;
                     return (uint64_t)regs;
@@ -1650,7 +1639,7 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         case 16: // ioctl
             p_debug("sys", "ioctl(fd=%d request=%lu argp=%p)", (int)arg1, (unsigned long)arg2, (void*)arg3);
-            regs->rax = (uint64_t)sys_ioctl((int)arg1, (unsigned long)arg2, (void*)arg3);
+            regs->rax = (uint64_t)sys_ioctl((int)arg1, (unsigned long)arg2 & 0xffffffffUL, (void*)arg3);
             return (uint64_t)regs;
 	case 158: // arch_prctl
             p_debug("sys", "arch_prctl(code=%d addr=%lu)", (int)arg1, (unsigned long)arg2);
@@ -1679,7 +1668,7 @@ uint64_t syscall_handler(registers_t* regs) {
                     return (uint64_t)regs;
                 }
                 if (kiov.iov_len == 0) continue;
-                long ret = sys_write(fd, kiov.iov_base, kiov.iov_len);
+                long ret = sys_write(fd, (void*)kiov.iov_base, kiov.iov_len);
                 if (ret < 0) {
                     regs->rax = total_written ? (uint64_t)total_written : (uint64_t)ret;
                     return (uint64_t)regs;
@@ -1699,8 +1688,8 @@ uint64_t syscall_handler(registers_t* regs) {
             int* child_tid = (int*)arg4;
             unsigned long tls = (unsigned long)arg5;
 
-            extern process_t* clone_process(process_t* src, registers_t* regs);
-            process_t* child = clone_process(current_process, regs);
+            extern process_t* clone_process(process_t* src, registers_t* regs, unsigned long clone_flags);
+            process_t* child = clone_process(current_process, regs, flags);
             if (!child) {
                 regs->rax = (uint64_t)-EAGAIN;
                 return (uint64_t)regs;
@@ -2123,101 +2112,27 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         }
         case 41: { // socket
-            int domain = (int)arg1;
-            int type = (int)arg2;
-            int protocol = (int)arg3;
-            p_debug("sys", "socket(domain=%d type=%d protocol=%d)", domain, type, protocol);
-            if (!current_process) { regs->rax = (uint64_t)-ESRCH; return (uint64_t)regs; }
-
-            struct socket* sock = NULL;
-            int ret = sock_create(domain, type, protocol, &sock);
-            if (ret < 0) { regs->rax = (uint64_t)ret; return (uint64_t)regs; }
-
-            int fd = -1;
-            for (int i = 0; i < MAX_FILES; i++) {
-                if (!current_process->files[i]) { fd = i; break; }
-            }
-            if (fd < 0) { sock_release(sock); regs->rax = (uint64_t)-EMFILE; return (uint64_t)regs; }
-
-            vfs_file_t* file = kzalloc(sizeof(*file));
-            if (!file) { sock_release(sock); regs->rax = (uint64_t)-ENOMEM; return (uint64_t)regs; }
-            file->flags = O_RDWR;
-            if (type & SOCK_CLOEXEC) file->fd_flags = FD_CLOEXEC;
-            file->socket = sock;
-            current_process->files[fd] = file;
-            regs->rax = (uint64_t)fd;
-            p_debug("sys", "socket -> fd=%d", fd);
+            regs->rax = (uint64_t)sys_sock_socket((int)arg1, (int)arg2, (int)arg3);
             return (uint64_t)regs;
         }
         case 50: { // listen
-            int sockfd = (int)arg1;
-            int backlog = (int)arg2;
-            p_debug("sys", "listen(fd=%d backlog=%d pid=%d)", sockfd, backlog, current_process ? current_process->pid : 0);
-            if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
-                regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
-            }
-            vfs_file_t* file = current_process->files[sockfd];
-            if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
-            regs->rax = (uint64_t)sock_listen(file->socket, backlog);
-            p_debug("sys", "listen -> %ld pid=%d", (long)regs->rax, current_process ? current_process->pid : 0);
+            regs->rax = (uint64_t)sys_sock_listen((int)arg1, (int)arg2);
             return (uint64_t)regs;
         }
         case 42: { // connect
-            int sockfd = (int)arg1;
-            const void* addr = (const void*)arg2;
-            int addrlen = (int)arg3;
-            p_debug("sys", "connect(sockfd=%d addr=%p addrlen=%d)", sockfd, addr, addrlen);
-            if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
-                regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
-            }
-            vfs_file_t* file = current_process->files[sockfd];
-            if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
-            regs->rax = (uint64_t)sock_connect(file->socket, addr, addrlen);
-            p_debug("sys", "connect -> %ld", (long)regs->rax);
+            regs->rax = (uint64_t)sys_sock_connect((int)arg1, (const void*)arg2, (int)arg3);
             return (uint64_t)regs;
         }
         case 43: { // accept
-            int sockfd = (int)arg1;
-            void* addr = (void*)arg2;
-            int* addrlen = (int*)arg3;
-            p_debug("sys", "accept(fd=%d addr=%p addrlen=%p pid=%d)", sockfd, addr, addrlen, current_process ? current_process->pid : 0);
-            if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
-                regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
-            }
-            vfs_file_t* file = current_process->files[sockfd];
-            if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
-
-            struct socket* newsock = NULL;
-            int ret = sock_accept(file->socket, &newsock);
-            p_debug("sys", "accept -> fd=%d ret=%d pid=%d", ret >= 0 ? ret : -1, ret, current_process ? current_process->pid : 0);
-            if (ret < 0) { regs->rax = (uint64_t)ret; return (uint64_t)regs; }
-
-            int nfd = -1;
-            for (int i = 0; i < MAX_FILES; i++) {
-                if (!current_process->files[i]) { nfd = i; break; }
-            }
-            if (nfd < 0) { sock_release(newsock); regs->rax = (uint64_t)-EMFILE; return (uint64_t)regs; }
-
-            vfs_file_t* nfile = kzalloc(sizeof(*nfile));
-            if (!nfile) { sock_release(newsock); regs->rax = (uint64_t)-ENOMEM; return (uint64_t)regs; }
-            nfile->flags = O_RDWR;
-            nfile->socket = newsock;
-            current_process->files[nfd] = nfile;
-            regs->rax = (uint64_t)nfd;
+            regs->rax = (uint64_t)sys_sock_accept((int)arg1, (void*)arg2, (void*)arg3, 0);
+            return (uint64_t)regs;
+        }
+        case 288: { // accept4
+            regs->rax = (uint64_t)sys_sock_accept((int)arg1, (void*)arg2, (void*)arg3, (int)arg4);
             return (uint64_t)regs;
         }
         case 49: { // bind
-            int sockfd = (int)arg1;
-            const struct sockaddr* addr = (const struct sockaddr*)arg2;
-            int addrlen = (int)arg3;
-            p_debug("sys", "bind(fd=%d addr=%p addrlen=%d pid=%d)", sockfd, addr, addrlen, current_process ? current_process->pid : 0);
-            if (!current_process || sockfd < 0 || sockfd >= MAX_FILES) {
-                regs->rax = (uint64_t)-EBADF; return (uint64_t)regs;
-            }
-            vfs_file_t* file = current_process->files[sockfd];
-            if (!file || !file->socket) { regs->rax = (uint64_t)-ENOTSOCK; return (uint64_t)regs; }
-            regs->rax = (uint64_t)sock_bind(file->socket, addr, addrlen);
-            p_debug("sys", "bind -> %ld pid=%d", (long)regs->rax, current_process ? current_process->pid : 0);
+            regs->rax = (uint64_t)sys_sock_bind((int)arg1, (const void*)arg2, (int)arg3);
             return (uint64_t)regs;
         }
         case 39: // getpid
@@ -2461,21 +2376,52 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = 0;
             return (uint64_t)regs;
 
-        case 48: // sync / signalfd4 (stub)
-            regs->rax = 0;
+        case 48: { // shutdown
+            regs->rax = (uint64_t)sys_sock_shutdown((int)arg1, (int)arg2);
             return (uint64_t)regs;
-        case 55: // clone3 / other (stub)
-            regs->rax = 0;
+        }
+        case 44: { // sendto
+            regs->rax = (uint64_t)sys_sock_sendto((int)arg1, (const void*)arg2, (size_t)arg3, (int)arg4, (const void*)arg5, (int)arg6);
             return (uint64_t)regs;
+        }
+        case 45: { // recvfrom
+            regs->rax = (uint64_t)sys_sock_recvfrom((int)arg1, (void*)arg2, (size_t)arg3, (int)arg4, (void*)arg5, (void*)arg6);
+            return (uint64_t)regs;
+        }
+        case 46: { // sendmsg
+            regs->rax = (uint64_t)sys_sock_sendmsg((int)arg1, (const void*)arg2, (int)arg3);
+            return (uint64_t)regs;
+        }
+        case 47: { // recvmsg
+            regs->rax = (uint64_t)sys_sock_recvmsg((int)arg1, (void*)arg2, (int)arg3);
+            return (uint64_t)regs;
+        }
+        case 51: { // getsockname
+            regs->rax = (uint64_t)sys_sock_getsockname((int)arg1, (void*)arg2, (void*)arg3);
+            return (uint64_t)regs;
+        }
+        case 52: { // getpeername
+            regs->rax = (uint64_t)sys_sock_getpeername((int)arg1, (void*)arg2, (void*)arg3);
+            return (uint64_t)regs;
+        }
+        case 53: { // socketpair
+            regs->rax = (uint64_t)sys_sock_socketpair((int)arg1, (int)arg2, (int)arg3, (void*)arg4);
+            return (uint64_t)regs;
+        }
+        case 55: { // getsockopt
+            regs->rax = (uint64_t)sys_sock_getsockopt((int)arg1, (int)arg2, (int)arg3, (void*)arg4, (void*)arg5);
+            return (uint64_t)regs;
+        }
         case 229: // clone3 / other (stub)
             regs->rax = 0;
             return (uint64_t)regs;
         case 40: // fcntl (stub)
             regs->rax = 0;
             return (uint64_t)regs;
-        case 54: // clone3 / other (stub)
-            regs->rax = 0;
+        case 54: { // setsockopt
+            regs->rax = (uint64_t)sys_sock_setsockopt((int)arg1, (int)arg2, (int)arg3, (const void*)arg4, (unsigned int)arg5);
             return (uint64_t)regs;
+        }
         case 202: // futex (stub)
             regs->rax = 0;
             return (uint64_t)regs;

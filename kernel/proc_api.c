@@ -73,7 +73,7 @@ static void staged_destroy(process_t *proc)
         vmm_free_user_pages(proc->pml4);
         pfree((void *)VIRT_TO_PHYS((uintptr_t)proc->pml4));
     }
-    if (proc->kstack_top) kfree((void *)(proc->kstack_top - 32768));
+    if (proc->kstack_top) kfree((void *)(proc->kstack_top - 65536));
     kfree(proc);
 }
 
@@ -138,9 +138,9 @@ long sys_proc_new(void)
     proc->pml4 = vmm_create_user_pml4();
     if (!proc->pml4) { kfree(proc); return -ENOMEM; }
 
-    void *kstack = kmalloc(32768);
+    void *kstack = kmalloc(65536);
     if (!kstack) { vmm_free_user_pages(proc->pml4); kfree(proc->pml4); kfree(proc); return -ENOMEM; }
-    proc->kstack_top = ((uintptr_t)kstack + 32768);
+    proc->kstack_top = ((uintptr_t)kstack + 65536);
     proc->stack_min = 0x00007ffff0000000ULL;
     proc->brk_start = 0;
     proc->brk = 0;
@@ -151,7 +151,7 @@ long sys_proc_new(void)
     if (h < 0) {
         vmm_free_user_pages(proc->pml4);
         kfree(proc->pml4);
-        kfree((void*)(proc->kstack_top - 32768));
+        kfree((void*)(proc->kstack_top - 65536));
         kfree(proc);
         return -ENOSPC;
     }
@@ -337,7 +337,7 @@ static int staged_commit(process_t *cur, proc_handle_t *h, registers_t *regs)
 
     proc_handle_free(h);
     staged->pml4 = NULL;
-    if (staged->kstack_top) kfree((void*)(staged->kstack_top - 32768));
+    if (staged->kstack_top) kfree((void*)(staged->kstack_top - 65536));
     kfree(staged);
 
     regs->rip = cur->entry;

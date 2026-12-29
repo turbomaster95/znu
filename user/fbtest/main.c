@@ -63,8 +63,8 @@ int main(int argc, char **argv) {
     memset(fb, 0, fbsize);
 
     /* Draw red rectangle (top-left) */
-    for (uint32_t y = 0; y < yres / 4; y++) {
-        for (uint32_t x = 0; x < xres / 4; x++) {
+    for (uint32_t y = 0; y < yres / 2; y++) {
+        for (uint32_t x = 0; x < xres / 2; x++) {
             uint8_t *px = (uint8_t *)fb + y * line_len + x * bytes_per_px;
             px[0] = 0xFF;  /* Blue */
             px[1] = 0x00;  /* Green */
@@ -74,8 +74,8 @@ int main(int argc, char **argv) {
     }
 
     /* Draw green rectangle (top-right) */
-    for (uint32_t y = 0; y < yres / 4; y++) {
-        for (uint32_t x = xres / 4; x < xres / 2; x++) {
+    for (uint32_t y = 0; y < yres / 2; y++) {
+        for (uint32_t x = xres / 2; x < xres; x++) {
             uint8_t *px = (uint8_t *)fb + y * line_len + x * bytes_per_px;
             px[0] = 0x00;
             px[1] = 0xFF;
@@ -85,8 +85,8 @@ int main(int argc, char **argv) {
     }
 
     /* Draw blue rectangle (bottom-left) */
-    for (uint32_t y = yres / 4; y < yres / 2; y++) {
-        for (uint32_t x = 0; x < xres / 4; x++) {
+    for (uint32_t y = yres / 2; y < yres; y++) {
+        for (uint32_t x = 0; x < xres / 2; x++) {
             uint8_t *px = (uint8_t *)fb + y * line_len + x * bytes_per_px;
             px[0] = 0x00;
             px[1] = 0x00;
@@ -96,8 +96,8 @@ int main(int argc, char **argv) {
     }
 
     /* Draw white rectangle (bottom-right) */
-    for (uint32_t y = yres / 4; y < yres / 2; y++) {
-        for (uint32_t x = xres / 4; x < xres / 2; x++) {
+    for (uint32_t y = yres / 2; y < yres; y++) {
+        for (uint32_t x = xres / 2; x < xres; x++) {
             uint8_t *px = (uint8_t *)fb + y * line_len + x * bytes_per_px;
             px[0] = 0xFF;
             px[1] = 0xFF;

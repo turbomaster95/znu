@@ -11,6 +11,7 @@
 #define SIGHUP   1
 #define SIGINT   2
 #define SIGKILL  9
+#define SIGPIPE  13
 #define SIGSTOP 19
 #define SIGTERM 15
 #define SIGCHLD 17
@@ -62,6 +63,7 @@ typedef struct process {
     int exit_code;
 
     uint64_t* pml4;
+    int shares_vm;
 
     uintptr_t entry;
     uintptr_t stack_top;
@@ -136,7 +138,7 @@ int proc_api_reparent(uint64_t pid, uint64_t parent_pid);
 int do_wait(int pid, int* status, int options, bool* should_block);
 registers_t* do_exit(int code);
 registers_t* do_exit_fault(int signo);
-process_t* clone_process(process_t* src, registers_t* regs);
+process_t* clone_process(process_t* src, registers_t* regs, unsigned long clone_flags);
 
 void kernel_signal_raise(process_t* proc, int signum);
 void signal_check_and_deliver(registers_t* regs);
