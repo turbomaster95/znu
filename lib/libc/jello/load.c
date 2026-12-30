@@ -409,9 +409,9 @@ process_t *create_process_from_jo(const uint8_t *data, uint64_t size, char **arg
         strncpy(proc->name, base, sizeof(proc->name) - 1);
     }
 
-    void *kstack = kmalloc(32768);
+    void *kstack = kmalloc(65536);
     if (!kstack) { kfree(proc); return NULL; }
-    proc->kstack_top = ((uintptr_t)kstack + 32768);
+    proc->kstack_top = ((uintptr_t)kstack + 65536);
 
     if (proc->pid == 1) init_process = proc;
 

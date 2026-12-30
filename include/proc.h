@@ -12,6 +12,7 @@
 #define SIGINT   2
 #define SIGKILL  9
 #define SIGPIPE  13
+#define SIGALRM  14
 #define SIGSTOP 19
 #define SIGTERM 15
 #define SIGCHLD 17
@@ -93,6 +94,9 @@ typedef struct process {
 
     bool is_kthread;
     uint64_t sleep_deadline;
+
+    uint64_t itimer_real_expiry;
+    uint64_t itimer_real_interval;
 
     uint64_t pending_signals;
     uint64_t blocked_signals;

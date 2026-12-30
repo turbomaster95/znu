@@ -96,7 +96,18 @@ static void wake_sleeping_processes(void) {
     for (int i = 0; i < MAX_PROCESSES; i++) {
         process_t* proc = processes[i];
 
-        if (!proc || proc->state != TASK_SLEEPING)
+        if (!proc)
+            continue;
+
+        if (proc->itimer_real_expiry && now >= proc->itimer_real_expiry) {
+            if (proc->itimer_real_interval)
+                proc->itimer_real_expiry = now + proc->itimer_real_interval;
+            else
+                proc->itimer_real_expiry = 0;
+            kernel_signal_raise(proc, SIGALRM);
+        }
+
+        if (proc->state != TASK_SLEEPING)
             continue;
 
         if (proc->sleep_deadline &&

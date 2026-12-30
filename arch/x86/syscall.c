@@ -1309,7 +1309,6 @@ long sys_ioctl(int fd, unsigned long request, void* argp) {
     }
 
     int r = vfs_ioctl(file->node, cmd, kbuf);
-    p_debug("sys", "ioctl(fd=%d request=%#lx argp=%p r=%d)", fd, (unsigned long)request, argp, r);
     if (r >= 0 && !by_value && sz) {
         if (takeout(argp, kbuf, sz) < 0) return -EFAULT;
     }
@@ -1553,19 +1552,15 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)sys_lseek((int)arg1, (int64_t)arg2, (int)arg3);
             return (uint64_t)regs;
         case 17: // pread64
-            p_debug("sys", "pread64(fd=%d buf=%p len=%zu off=%llu)", (int)arg1, (void*)arg2, (size_t)arg3, (unsigned long long)arg4);
             regs->rax = (uint64_t)sys_pread((int)arg1, (void*)arg2, (size_t)arg3, arg4);
             return (uint64_t)regs;
         case 18: // pwrite64
-            p_debug("sys", "pwrite64(fd=%d buf=%p len=%zu off=%llu)", (int)arg1, (const void*)arg2, (size_t)arg3, (unsigned long long)arg4);
             regs->rax = (uint64_t)sys_pwrite((int)arg1, (const void*)arg2, (size_t)arg3, arg4);
             return (uint64_t)regs;
         case 257: // openat
-            p_debug("sys", "openat(dirfd=%d path=%p flags=%d mode=%d)", (int)arg1, (const char*)arg2, (int)arg3, (uint32_t)arg4);
             regs->rax = (uint64_t)sys_openat((int)arg1, (const char*)arg2, (int)arg3, (uint32_t)arg4);
             return (uint64_t)regs;
         case 262: { // newfstatat
-            p_debug("sys", "newfstatat(dirfd=%d path=%p stat=%p flags=%d)", (int)arg1, (const char*)arg2, (struct stat*)arg3, (int)arg4);
             if (!arg3 || !user_range_ok((void*)arg3, sizeof(struct stat))) {
                 regs->rax = (uint64_t)-EFAULT;
                 return (uint64_t)regs;
@@ -1618,31 +1613,24 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)sys_stat((const char*)arg1, (struct stat*)arg2);
             return (uint64_t)regs;
         case 5: // fstat
-            p_debug("sys", "fstat(fd=%d stat=%p)", (int)arg1, (struct stat*)arg2);
             regs->rax = (uint64_t)sys_fstat((int)arg1, (struct stat*)arg2);
             return (uint64_t)regs;
         case 6: // lstat
-            p_debug("sys", "lstat(path=%p stat=%p)", (const char*)arg1, (struct stat*)arg2);
             regs->rax = (uint64_t)sys_lstat((const char*)arg1, (struct stat*)arg2);
             return (uint64_t)regs;
         case 9: // mmap
-            p_debug("sys", "mmap(addr=%p len=%zu prot=%d flags=%d fd=%d off=%llu)",
-                (void*)arg1, (size_t)arg2, (int)arg3, (int)arg4, (int)arg5, (unsigned long long)arg6);
             regs->rax = (uint64_t)sys_mmap((void*)arg1, (size_t)arg2, (int)arg3, (int)arg4, (int)arg5, arg6);
             return (uint64_t)regs;
         case 12: // brk
-            p_debug("sys", "brk(addr=%p)", (void*)arg1);
             regs->rax = (uint64_t)sys_brk((void*)arg1);
             return (uint64_t)regs;
         case 15: // sys_sigreturn
             regs->rax = (uint64_t)sys_sigreturn(regs);
             return (uint64_t)regs;
         case 16: // ioctl
-            p_debug("sys", "ioctl(fd=%d request=%lu argp=%p)", (int)arg1, (unsigned long)arg2, (void*)arg3);
             regs->rax = (uint64_t)sys_ioctl((int)arg1, (unsigned long)arg2 & 0xffffffffUL, (void*)arg3);
             return (uint64_t)regs;
 	case 158: // arch_prctl
-            p_debug("sys", "arch_prctl(code=%d addr=%lu)", (int)arg1, (unsigned long)arg2);
             regs->rax = (uint64_t)sys_arch_prctl((int)arg1, (unsigned long)arg2);
             return (uint64_t)regs;
 	case 205:
@@ -1680,8 +1668,6 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
 	}
         case 56: { // clone(flags, stack, parent_tid, child_tid, tls)
-            p_debug("sys", "clone(flags=%lx stack=%p ptid=%p ctid=%p tls=%lx)",
-                (unsigned long)arg1, (void*)arg2, (int*)arg3, (int*)arg4, (unsigned long)arg5);
             unsigned long flags = (unsigned long)arg1;
             void* child_stack = (void*)arg2;
             int* parent_tid = (int*)arg3;
@@ -1738,7 +1724,6 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         }
         case 21: // access
-            p_debug("sys", "access(path=%p mode=%d)", (const char*)arg1, (int)arg2);
             regs->rax = (uint64_t)k_faccessat(AT_FDCWD, (const char*)arg1, (int)arg2, 0);
             return (uint64_t)regs;
         case 76: { // truncate
@@ -1856,16 +1841,12 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)sys_mount(arg1, arg2, arg3);
             return (uint64_t)regs;
         case 318: // getrandom
-            p_debug("sys", "getrandom(buf=%p len=%zu flags=%u)", (void*)arg1, (size_t)arg2, (unsigned int)arg3);
             regs->rax = (uint64_t)sys_getrandom((void*)arg1, (size_t)arg2, (unsigned int)arg3);
             return (uint64_t)regs;
         case 7: // poll
-            p_debug("sys", "poll(fds=%p nfds=%lu timeout=%d)", (struct pollfd*)arg1, (unsigned long)arg2, (int)arg3);
             regs->rax = (uint64_t)k_poll((struct pollfd*)arg1, (unsigned long)arg2, (int)arg3);
             return (uint64_t)regs;
         case 23: { // select(nfds, readfds, writefds, exceptfds, timeout)
-            p_debug("sys", "select(nfds=%d readfds=%p writefds=%p exceptfds=%p timeout=%p)",
-                (int)arg1, (void*)arg2, (void*)arg3, (void*)arg4, (struct timeval*)arg5);
             int nfds = (int)arg1;
             void *readfds = (void *)arg2;
             void *writefds = (void *)arg3;
@@ -1953,12 +1934,10 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         }
         case 271: // ppoll
-            p_debug("sys", "ppoll(fds=%p nfds=%lu timeout_ts=%p)", (struct pollfd*)arg1, (unsigned long)arg2, (const struct timespec*)arg3);
             regs->rax = (uint64_t)k_poll((struct pollfd*)arg1, (unsigned long)arg2,
                                          arg3 ? (int)((const int64_t*)arg3)[0] * 1000 + ((const int64_t*)arg3)[1] / 1000000 : -1);
             return (uint64_t)regs;
         case 291: { // epoll_create1
-            p_debug("sys", "epoll_create1(flags=%d)", (int)arg1);
             int flags = (int)arg1;
             (void)flags;
             if (!current_process) { regs->rax = (uint64_t)-ESRCH; return (uint64_t)regs; }
@@ -1982,7 +1961,6 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         }
         case 233: { // epoll_ctl
-            p_debug("sys", "epoll_ctl(epfd=%d op=%d fd=%d event=%p)", (int)arg1, (int)arg2, (int)arg3, (struct epoll_event*)arg4);
             int epfd = (int)arg1;
             int op = (int)arg2;
             int fd = (int)arg3;
@@ -2039,7 +2017,6 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         }
         case 232: { // epoll_wait
-            p_debug("sys", "epoll_wait(epfd=%d events=%p maxevents=%d timeout=%d)", (int)arg1, (struct epoll_event*)arg2, (int)arg3, (int)arg4);
             int epfd = (int)arg1;
             struct epoll_event* events = (struct epoll_event*)arg2;
             int maxevents = (int)arg3;
@@ -2075,7 +2052,6 @@ uint64_t syscall_handler(registers_t* regs) {
             return (uint64_t)regs;
         }
         case 281: { // epoll_pwait
-            p_debug("sys", "epoll_pwait(epfd=%d events=%p maxevents=%d timeout=%d)", (int)arg1, (struct epoll_event*)arg2, (int)arg3, (int)arg4);
             int epfd = (int)arg1;
             struct epoll_event* events = (struct epoll_event*)arg2;
             int maxevents = (int)arg3;
@@ -2197,7 +2173,6 @@ uint64_t syscall_handler(registers_t* regs) {
 	    regs->rax = k_dup2((int)arg1, (int)arg2, (int)arg3 & O_CLOEXEC);
 	    return (uint64_t)regs;
 	case 72: // fcntl
-            p_debug("sys", "fcntl(fd=%d cmd=%d arg=%ld)", (int)arg1, (int)arg2, (long)arg3);
 	    regs->rax = (uint64_t)sys_fcntl((int)arg1, (int)arg2, (long)arg3);
 	    return (uint64_t)regs;
 	case 80: { // chdir
@@ -2293,6 +2268,63 @@ uint64_t syscall_handler(registers_t* regs) {
 	case 334: // rseq
 	    regs->rax = (uint64_t)-ENOSYS;
 	    return (uint64_t)regs;
+
+	case 38: { // setitimer
+	    struct k_timeval { long tv_sec; long tv_usec; };
+	    struct k_itimerval { struct k_timeval it_interval; struct k_timeval it_value; };
+
+	    if ((long)arg1 < 0 || (long)arg1 > 2) {
+	        regs->rax = (uint64_t)-EINVAL;
+	        return (uint64_t)regs;
+	    }
+
+	    extern uint64_t get_timer_ticks(void);
+	    uint64_t now = get_timer_ticks();
+
+	    if ((long)arg1 == 0 && arg3) {
+	        struct k_itimerval cur = {0};
+	        if (current_process->itimer_real_expiry) {
+	            uint64_t rem = 0;
+	            if (current_process->itimer_real_expiry > now)
+	                rem = current_process->itimer_real_expiry - now;
+	            cur.it_value.tv_sec = (long)(rem / 1000ULL);
+	            cur.it_value.tv_usec = (long)((rem % 1000ULL) * 1000ULL);
+	            cur.it_interval.tv_sec = (long)(current_process->itimer_real_interval / 1000ULL);
+	            cur.it_interval.tv_usec = (long)((current_process->itimer_real_interval % 1000ULL) * 1000ULL);
+	        }
+	        if (takeout((void*)arg3, &cur, sizeof(cur)) < 0) {
+	            regs->rax = (uint64_t)-EFAULT;
+	            return (uint64_t)regs;
+	        }
+	    }
+
+	    if (arg2) {
+	        struct k_itimerval nv;
+	        if (takein(&nv, (void*)arg2, sizeof(nv)) < 0) {
+	            regs->rax = (uint64_t)-EFAULT;
+	            return (uint64_t)regs;
+	        }
+	        if (nv.it_value.tv_sec < 0 || nv.it_value.tv_usec < 0 || nv.it_value.tv_usec >= 1000000L ||
+	            nv.it_interval.tv_sec < 0 || nv.it_interval.tv_usec < 0 || nv.it_interval.tv_usec >= 1000000L) {
+	            regs->rax = (uint64_t)-EINVAL;
+	            return (uint64_t)regs;
+	        }
+	        if ((long)arg1 == 0) {
+	            uint64_t value_ms = (uint64_t)nv.it_value.tv_sec * 1000ULL + (uint64_t)nv.it_value.tv_usec / 1000ULL;
+	            uint64_t interval_ms = (uint64_t)nv.it_interval.tv_sec * 1000ULL + (uint64_t)nv.it_interval.tv_usec / 1000ULL;
+	            if (value_ms) {
+	                current_process->itimer_real_expiry = now + value_ms;
+	                current_process->itimer_real_interval = interval_ms;
+	            } else {
+	                current_process->itimer_real_expiry = 0;
+	                current_process->itimer_real_interval = 0;
+	            }
+	        }
+	    }
+
+	    regs->rax = 0;
+	    return (uint64_t)regs;
+	}
 
 	case 35: { // nanosleep
 	    struct timespec { long tv_sec; long tv_nsec; };
@@ -2690,12 +2722,17 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)sys_zfilt((const void*)arg1, (size_t)arg2, (struct zfilt_result*)arg3);
     	    return (uint64_t)regs;
 
-        default:
-	    p_warn("sys", "unsupported syscall: %ld pid=%d rip=0x%lx arg1=0x%lx arg2=0x%lx arg3=0x%lx",
-	           (long)num, current_process ? current_process->pid : -1,
-	           (unsigned long)regs->rip, (unsigned long)regs->rdi,
-	           (unsigned long)regs->rsi, (unsigned long)regs->rdx);
+        default: {
+	    static uint8_t unsupported_seen[512 / 8];
+	    if (num < 512 && !(unsupported_seen[num / 8] & (1U << (num % 8)))) {
+	        unsupported_seen[num / 8] |= (uint8_t)(1U << (num % 8));
+	        p_warn("sys", "unsupported syscall: %ld pid=%d rip=0x%lx arg1=0x%lx arg2=0x%lx arg3=0x%lx",
+	               (long)num, current_process ? current_process->pid : -1,
+	               (unsigned long)regs->rip, (unsigned long)regs->rdi,
+	               (unsigned long)regs->rsi, (unsigned long)regs->rdx);
+	    }
             regs->rax = (uint64_t)-ENOSYS;
             return (uint64_t)regs;
+	}
     }
 }

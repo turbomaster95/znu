@@ -185,7 +185,6 @@ static int devfs_evdev_ioctl(vfs_node_t* node, unsigned long request, void* argp
     if (type != 'E') return -ENOTTY;
     if (size > EVDEV_IOCTL_MAX) return -EINVAL;
 
-    p_debug("evdev", "ioctl type='E' nr=0x%x size=%zu", nr, size);
 
     bool mouse = (node == mouse_node);
     const char* name = mouse ? "znu-mouse" : "znu-keyboard";
@@ -233,8 +232,6 @@ static int devfs_evdev_ioctl(vfs_node_t* node, unsigned long request, void* argp
             return 0;
         }
         case 0x02: { /* EVIOCGID */
-            p_debug("evdev", "EVIOCGID: node=%p mouse_node=%p mouse=%d size=%zu",
-                    node, mouse_node, (int)mouse, size);
             if (size < sizeof(struct input_id)) return -EINVAL;
             struct input_id id = {
                 .bustype = BUS_I8042,
@@ -242,8 +239,6 @@ static int devfs_evdev_ioctl(vfs_node_t* node, unsigned long request, void* argp
                 .product = (uint16_t)(mouse ? 0x0002 : 0x0001),
                 .version = 0x0100,
             };
-            p_debug("evdev", "EVIOCGID: bustype=%u vendor=%u product=%u version=%u",
-                    id.bustype, id.vendor, id.product, id.version);
             memcpy(argp, &id, sizeof(id));
             return 0;
         }

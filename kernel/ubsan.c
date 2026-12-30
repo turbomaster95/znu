@@ -134,7 +134,11 @@ void __ubsan_handle_divrem_overflow_abort(struct ubsan_overflow_data *data, uint
 }
 
 void __ubsan_handle_load_invalid_value_abort(void *data, uintptr_t lhs, uintptr_t rhs) {
-    ubsan_log_header("Invalid Load Value", &((struct ubsan_invalid_value_data *)data)->location);
+    struct ubsan_invalid_value_data *d = (struct ubsan_invalid_value_data *)data;
+    ubsan_log_header("Invalid Load Value", &d->location);
+    debugln("  Type   : %s\n", d->type->type_name);
+    debugln("  Value  : %#lx (arg2: %#lx)\n", (unsigned long)lhs, (unsigned long)rhs);
+    debugln("  Caller : %p\n", __builtin_return_address(0));
     panic("[ubsan] Invalid Value Loaded");
 }
 
