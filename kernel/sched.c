@@ -254,6 +254,9 @@ static void process_destroy(process_t* proc) {
 
     process_close_files(proc);
 
+    extern void futex_cleanup_process(uint64_t pid);
+    futex_cleanup_process(proc->pid);
+
     if (proc->kstack_top) {
         uintptr_t stack_base = proc->kstack_top - 65536;
         kfree((void*)stack_base);

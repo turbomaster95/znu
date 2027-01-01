@@ -98,6 +98,10 @@ registers_t* k_exception_handler(registers_t *regs) {
 
             debugln("Page Fault at %p (err=0x%x)", (void*)cr2,
                     (unsigned)regs->err_code);
+
+            if (current_process) {
+                debugln("last syscall nr=%ld", (long)current_process->syscall_nr);
+            }
         }
 
         /* A fault in ring 3 belongs to the process: kill it and keep the system.

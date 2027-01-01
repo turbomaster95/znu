@@ -1987,11 +1987,33 @@ static long k_sendfile(int out_fd, int in_fd, off_t* offset, size_t count) {
     return total ? (long)total : 0;
 }
 
+#define FUTEX_PRIVATE_FLAG 128
+#define FUTEX_CLOCK_REALTIME 256
+#define FUTEX_CMD_MASK ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME)
+
+struct futex_waiter {
+    int used;
+    uintptr_t uaddr;
+    uint64_t pid;
+};
+
+static struct futex_waiter futex_waiters[256];
+
+void futex_cleanup_process(uint64_t pid) {
+    for (int i = 0; i < 256; i++) {
+        if (futex_waiters[i].used && futex_waiters[i].pid == pid)
+            futex_waiters[i].used = 0;
+    }
+}
+
 uint64_t syscall_handler(registers_t* regs) {
     // debugln("kstack_top=0x%lx RSP=0x%lx depth=%lu",
      //   current_process->kstack_top, (uint64_t)__builtin_frame_address(0),
        // current_process->kstack_top - (uint64_t)__builtin_frame_address(0));   
     int64_t num = (int64_t)regs->rax;
+
+    if (current_process && num != 202)
+        current_process->syscall_nr = num;
 
     if (current_process && current_process->syscall_trace &&
         current_process->ptrace_parent != 0) {
@@ -2933,9 +2955,77 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)sys_sock_setsockopt((int)arg1, (int)arg2, (int)arg3, (const void*)arg4, (unsigned int)arg5);
             return (uint64_t)regs;
         }
-        case 202: // futex (stub)
+        case 202: { // futex
+            uintptr_t uaddr = arg1;
+            int op = (int)(arg2 & ~FUTEX_PRIVATE_FLAG);
+            int val = (int)arg3;
+            if (!current_process || !uaddr || !user_range_ok((void*)uaddr, sizeof(int))) {
+                regs->rax = (uint64_t)-EINVAL;
+                return (uint64_t)regs;
+            }
+
+            if (op == 0 || op == 9) { // FUTEX_WAIT / WAIT_BITSET
+                int expected = 0;
+                if (takein(&expected, (void*)uaddr, sizeof(int)) < 0) {
+                    regs->rax = (uint64_t)-EFAULT;
+                    return (uint64_t)regs;
+                }
+                if (expected != val) {
+                    regs->rax = (uint64_t)-EAGAIN;
+                    return (uint64_t)regs;
+                }
+
+                int slot = -1;
+                for (int i = 0; i < 256; i++) {
+                    if (!futex_waiters[i].used) { slot = i; break; }
+                }
+                if (slot < 0) {
+                    regs->rax = (uint64_t)-ENOMEM;
+                    return (uint64_t)regs;
+                }
+                futex_waiters[slot].used = 1;
+                futex_waiters[slot].uaddr = uaddr;
+                futex_waiters[slot].pid = current_process->pid;
+
+                current_process->state = TASK_WAITING;
+                current_process->wait_reason = WAIT_IPC;
+                current_process->wait_channel = (void*)uaddr;
+                current_process->wait_pid = -1;
+
+                regs->rip -= 2;
+                return 1;
+            }
+
+            if (op == 1 || op == 10) { // FUTEX_WAKE / WAKE_BITSET
+                int to_wake = val;
+                if (to_wake <= 0) to_wake = 256;
+                int woken = 0;
+                for (int i = 0; i < 256 && woken < to_wake; i++) {
+                    if (!futex_waiters[i].used) continue;
+                    if (futex_waiters[i].uaddr != uaddr) continue;
+
+                    uint64_t pid = futex_waiters[i].pid;
+                    futex_waiters[i].used = 0;
+
+                    for (int j = 0; j < MAX_PROCESSES; j++) {
+                        if (!processes[j] || processes[j]->pid != pid) continue;
+                        if (processes[j]->state == TASK_WAITING) {
+                            processes[j]->state = TASK_READY;
+                            processes[j]->wait_reason = WAIT_NONE;
+                            processes[j]->wait_channel = NULL;
+                            processes[j]->wait_pid = -1;
+                        }
+                        break;
+                    }
+                    woken++;
+                }
+                regs->rax = (uint64_t)woken;
+                return (uint64_t)regs;
+            }
+
             regs->rax = 0;
             return (uint64_t)regs;
+        }
         case 251: // io_getevents (stub)
             regs->rax = 0;
             return (uint64_t)regs;
