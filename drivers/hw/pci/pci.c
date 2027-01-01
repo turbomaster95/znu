@@ -1,3 +1,4 @@
+#include <page.h>
 #include <pci.h>
 #include <kernel/initcall.h>
 #include <stdlib.h>
@@ -89,7 +90,10 @@ static void pci_probe_bars(pci_device_t* dev) {
             uint64_t mask = ((uint64_t)mask_high << 32) | (mask_low & ~0xFULL);
             uint64_t base = ((uint64_t)original_high << 32) | (original_low & ~0xFULL);
             uint64_t size = ~mask + 1ULL;
-            if (!mask || !size) { i++; continue; }
+            if (!mask || !size) {
+                i++;
+                continue;
+            }
             dev->bar_type[i] = PCI_BAR_MMIO;
             dev->bar_width[i] = 64;
             dev->bar_prefetchable[i] = (original_low & 8U) != 0;
@@ -165,6 +169,9 @@ static void pci_add_device(uint8_t bus, uint8_t slot, uint8_t func) {
        bars[i].type = dev->bar_type[i];
        bars[i].width = dev->bar_width[i];
        bars[i].prefetchable = dev->bar_prefetchable[i];
+       bars[i].mapped = (dev->bar_type[i] == PCI_BAR_MMIO && dev->bar_base[i])
+                            ? PHYS_TO_VIRT(dev->bar_base[i])
+                            : NULL;
     }
 
     p_debug("pci", "PCI %02X:%02X.%u class=%02X subclass=%02X progif=%02X vendor=%04X device=%04X [%s %s]",
@@ -173,9 +180,10 @@ static void pci_add_device(uint8_t bus, uint8_t slot, uint8_t func) {
             pci_get_vendor_name(dev->vendor_id),
             pci_get_class_name(dev->class_code, dev->subclass, dev->prog_if));
 
-    devkit_publish_pci_device(dev->bus, dev->slot, dev->func,
-                               dev->vendor_id, dev->device_id,
-                               bars, dev->irq);
+    devkit_publish_pci_device_ex(dev->bus, dev->slot, dev->func,
+                                 dev->vendor_id, dev->device_id, bars,
+                                 dev->irq, dev->class_code, dev->subclass,
+                                 dev->prog_if, dev->revision);
 }
 
 static void pci_scan_device(uint8_t bus, uint8_t slot) {
