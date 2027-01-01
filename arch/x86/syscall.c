@@ -49,6 +49,15 @@ extern uint64_t timekeeper_timefromboot(void);
 
 #include <sys/stat.h>
 
+static bool str_contains(const char* hay, const char* needle) {
+    if (!hay || !needle || !*needle) return false;
+    size_t nl = strlen(needle);
+    for (; *hay; hay++) {
+        if (strncmp(hay, needle, nl) == 0) return true;
+    }
+    return false;
+}
+
 bool is_user_addr(void* ptr, size_t len) {
     return user_range_ok(ptr, len) != 0;
 }
@@ -184,7 +193,8 @@ static int resolve_parent(const char* path, vfs_node_t** parent_out, char* name,
         *slash = '\0';
         *parent_out = vfs_path_to_node(clean);
     }
-    if (!*parent_out || (*parent_out)->type != VFS_DIRECTORY) return -ENOTDIR;
+    if (!*parent_out) return -ENOENT;
+    if ((*parent_out)->type != VFS_DIRECTORY) return -ENOTDIR;
 
     const char* leaf = slash + 1;
     if (!leaf[0] || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) return -EINVAL;
@@ -221,6 +231,24 @@ long sys_read(int fd, void* buf, size_t count) {
         }
         semaphore_signal(&p->space_sem);
         return (long)n;
+    }
+
+    if (file->eventfd) {
+        struct eventfd* efd = file->eventfd;
+        if (count < 8) return -EINVAL;
+        while (efd->count == 0) {
+            if (file->flags & O_NONBLOCK) return -EAGAIN;
+            sleep(1);
+        }
+        uint64_t val;
+        if (efd->flags & 1) { /* EFD_SEMAPHORE */
+            val = 1;
+            efd->count--;
+        } else {
+            val = efd->count;
+            efd->count = 0;
+        }
+        return takeout(buf, &val, 8) < 0 ? -EFAULT : 8;
     }
 
     if (file->socket) {
@@ -295,6 +323,20 @@ long sys_write(int fd, const void* buf, size_t count) {
             semaphore_wait(&p->space_sem);
         }
         return (long)n;
+    }
+
+    if (file->eventfd) {
+        struct eventfd* efd = file->eventfd;
+        if (count != 8) return -EINVAL;
+        uint64_t val;
+        if (takein(&val, buf, 8) < 0) return -EFAULT;
+        if (val == ~0ULL) return -EINVAL;
+        while (efd->count > ~0ULL - val) {
+            if (file->flags & O_NONBLOCK) return -EAGAIN;
+            sleep(1);
+        }
+        efd->count += val;
+        return 8;
     }
 
     if (file->socket) {
@@ -396,6 +438,11 @@ int sys_close(int fd) {
         }
     }
 
+    if (file->eventfd) {
+        struct eventfd* efd = file->eventfd;
+        if (--efd->ref_count <= 0) kfree(efd);
+    }
+
     if (file->socket) {
         sock_release(file->socket);
     }
@@ -455,6 +502,28 @@ static int k_pipe(int fds[2], int flags) {
     fds[0] = rfd;
     fds[1] = wfd;
     return 0;
+}
+
+static int k_eventfd(unsigned int initval, int flags) {
+    if (!current_process) return -ESRCH;
+    if (flags & ~(O_CLOEXEC | O_NONBLOCK | 1)) return -EINVAL;
+    struct eventfd* efd = kzalloc(sizeof(*efd));
+    if (!efd) return -ENOMEM;
+    efd->count = initval;
+    efd->flags = (unsigned int)flags;
+    efd->ref_count = 1;
+    int fd = -1;
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (!current_process->files[i]) { fd = i; break; }
+    }
+    if (fd < 0) { kfree(efd); return -EMFILE; }
+    vfs_file_t* f = kzalloc(sizeof(vfs_file_t));
+    if (!f) { kfree(efd); return -ENOMEM; }
+    f->flags = O_RDWR | (flags & O_NONBLOCK);
+    f->fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
+    f->eventfd = efd;
+    current_process->files[fd] = f;
+    return fd;
 }
 
 static int k_dup(int oldfd) {
@@ -614,6 +683,9 @@ struct pollfd {
 };
 
 static short poll_revents(vfs_file_t* f) {
+    if (f->eventfd) {
+        return (f->eventfd->count > 0 ? POLLIN : 0) | POLLOUT;
+    }
     if (f->pipe) {
         struct vfse_pipe* p = f->pipe;
         short r = 0;
@@ -847,7 +919,7 @@ int sys_fstat(int fd, struct stat* buf) {
 
     vfs_file_t* file = current_process->files[fd];
     struct stat kstat;
-    if (file->pipe) {
+    if (file->pipe || file->eventfd) {
         memset(&kstat, 0, sizeof(kstat));
         kstat.st_mode = S_IFIFO | 0600;
         kstat.st_nlink = 1;
@@ -1156,6 +1228,180 @@ void* sys_mmap(void* addr, size_t len, int prot, int flags, int fd, uint64_t off
     return (void*)start;
 }
 
+#define ZNU_IPC_PRIVATE 0
+#define ZNU_IPC_CREAT   01000
+#define ZNU_IPC_EXCL    02000
+#define ZNU_IPC_RMID    0
+#define ZNU_IPC_SET     1
+#define ZNU_IPC_STAT    2
+#define ZNU_SHM_RDONLY  010000
+#define ZNU_SHM_RND     02000
+#define ZNU_SHM_MAX_SEGS  32
+#define ZNU_SHM_MAX_PAGES 1024
+#define ZNU_SHM_MAX_ATT   64
+
+struct znu_shm_seg {
+    int used;
+    int deleted;
+    int id;
+    int key;
+    size_t size;
+    size_t pages;
+    uintptr_t phys[ZNU_SHM_MAX_PAGES];
+    int nattached;
+};
+
+struct znu_shm_att {
+    int used;
+    uint64_t pid;
+    int shmid;
+    uintptr_t addr;
+    size_t len;
+};
+
+static struct znu_shm_seg shm_segs[ZNU_SHM_MAX_SEGS];
+static struct znu_shm_att shm_atts[ZNU_SHM_MAX_ATT];
+static int shm_next_id = 1;
+
+static void shm_free_seg(struct znu_shm_seg* seg) {
+    for (size_t i = 0; i < seg->pages; i++) {
+        if (seg->phys[i]) pfree((void*)seg->phys[i]);
+        seg->phys[i] = 0;
+    }
+    memset(seg, 0, sizeof(*seg));
+}
+
+static struct znu_shm_seg* shm_find_id(int shmid) {
+    for (int i = 0; i < ZNU_SHM_MAX_SEGS; i++) {
+        if (shm_segs[i].used && shm_segs[i].id == shmid) return &shm_segs[i];
+    }
+    return NULL;
+}
+
+static long sys_shmget(int key, size_t size, int shmflg) {
+    if (size == 0) return -EINVAL;
+    size_t aligned = PAGE_ALIGN_UP(size);
+    size_t pages = aligned / 4096;
+    if (pages == 0 || pages > ZNU_SHM_MAX_PAGES) return -ENOMEM;
+
+    if (key != ZNU_IPC_PRIVATE) {
+        for (int i = 0; i < ZNU_SHM_MAX_SEGS; i++) {
+            struct znu_shm_seg* seg = &shm_segs[i];
+            if (!seg->used || seg->deleted || seg->key != key) continue;
+            if ((shmflg & ZNU_IPC_CREAT) && (shmflg & ZNU_IPC_EXCL)) return -EEXIST;
+            if (size > seg->size) return -EINVAL;
+            return seg->id;
+        }
+    }
+    if (!(shmflg & ZNU_IPC_CREAT)) return -ENOENT;
+
+    for (int i = 0; i < ZNU_SHM_MAX_SEGS; i++) {
+        struct znu_shm_seg* seg = &shm_segs[i];
+        if (seg->used) continue;
+        memset(seg, 0, sizeof(*seg));
+        seg->used = 1;
+        seg->id = shm_next_id++;
+        seg->key = key;
+        seg->size = aligned;
+        seg->pages = pages;
+        return seg->id;
+    }
+    return -ENOSPC;
+}
+
+static long sys_shmat(int shmid, uintptr_t shmaddr, int shmflg) {
+    if (!current_process) return -ESRCH;
+    struct znu_shm_seg* seg = shm_find_id(shmid);
+    if (!seg || seg->deleted) return -EINVAL;
+
+    size_t len = seg->pages * 4096;
+    uintptr_t start;
+    if (shmaddr) {
+        if (shmflg & ZNU_SHM_RND) start = PAGE_ALIGN_DOWN(shmaddr);
+        else if (shmaddr & 0xFFF) return -EINVAL;
+        else start = shmaddr;
+    } else {
+        start = mmap_bump;
+        if (start + len >= ZNU_USER_LIMIT) return -ENOMEM;
+        mmap_bump = PAGE_ALIGN_UP(start + len);
+    }
+    if (start + len <= start || start + len >= ZNU_USER_LIMIT) return -ENOMEM;
+
+    for (size_t i = 0; i < seg->pages; i++) {
+        if (!seg->phys[i]) {
+            void* phys = palloc_zero();
+            if (!phys) return -ENOMEM;
+            seg->phys[i] = (uintptr_t)phys;
+        }
+    }
+    uint64_t pte = PTE_PRESENT | PTE_USER;
+    if (!(shmflg & ZNU_SHM_RDONLY)) pte |= PTE_WRITABLE;
+    if (nx_supported) pte |= PTE_NX;
+    for (size_t i = 0; i < seg->pages; i++)
+        map_page(current_process->pml4, start + i * 4096, seg->phys[i], pte);
+
+    struct znu_shm_att* att = NULL;
+    for (int i = 0; i < ZNU_SHM_MAX_ATT; i++) {
+        if (!shm_atts[i].used) { att = &shm_atts[i]; break; }
+    }
+    if (!att) return -ENOMEM;
+    att->used = 1;
+    att->pid = current_process->pid;
+    att->shmid = shmid;
+    att->addr = start;
+    att->len = len;
+    seg->nattached++;
+    return (long)start;
+}
+
+static long sys_shmdt(uintptr_t shmaddr) {
+    if (!current_process) return -ESRCH;
+    struct znu_shm_att* att = NULL;
+    for (int i = 0; i < ZNU_SHM_MAX_ATT; i++) {
+        if (shm_atts[i].used && shm_atts[i].pid == current_process->pid &&
+            shm_atts[i].addr == PAGE_ALIGN_DOWN(shmaddr)) {
+            att = &shm_atts[i];
+            break;
+        }
+    }
+    if (!att) return -EINVAL;
+    for (size_t off = 0; off < att->len; off += 4096)
+        unmap_page(current_process->pml4, att->addr + off);
+    struct znu_shm_seg* seg = shm_find_id(att->shmid);
+    att->used = 0;
+    if (seg) {
+        if (seg->nattached > 0) seg->nattached--;
+        if (seg->deleted && seg->nattached == 0) shm_free_seg(seg);
+    }
+    return 0;
+}
+
+static long sys_shmctl(int shmid, int cmd, void* ubuf) {
+    struct znu_shm_seg* seg = shm_find_id(shmid);
+    if (!seg) return -EINVAL;
+    if (cmd == ZNU_IPC_RMID) {
+        seg->deleted = 1;
+        if (seg->nattached == 0) shm_free_seg(seg);
+        return 0;
+    }
+    if (seg->deleted) return -EIDRM;
+    if (cmd == ZNU_IPC_SET) return 0;
+    if (cmd == ZNU_IPC_STAT) {
+        if (!ubuf || !user_range_ok(ubuf, 112)) return -EFAULT;
+        uint8_t buf[112];
+        memset(buf, 0, sizeof(buf));
+        uint32_t* p32 = (uint32_t*)buf;
+        p32[0] = (uint32_t)seg->key;
+        p32[5] = 0600;
+        uint64_t* p64;
+        p64 = (uint64_t*)(buf + 48); *p64 = seg->size;
+        p64 = (uint64_t*)(buf + 80); p64[0] = 0; /* cpid/lpid */
+        p64 = (uint64_t*)(buf + 88); *p64 = (uint64_t)seg->nattached;
+        return takeout(ubuf, buf, sizeof(buf)) < 0 ? -EFAULT : 0;
+    }
+    return -EINVAL;
+}
+
 long sys_mprotect(void* addr, size_t len, int prot) {
     if (!len) return 0;
     if (!current_process || !addr) return -EINVAL;
@@ -1340,7 +1586,6 @@ long sys_execve(const char* path, char** argv, char** envp, registers_t* regs) {
     int pr = takein_str(kpath, path, sizeof(kpath));
     if (pr < 0) return pr;
 
-    p_info("sys", "PID %d EXECVE: %s", current_process->pid, kpath);
 
     char abspath[4096];
     int rp = resolve_at_path(AT_FDCWD, path, abspath, sizeof(abspath));
@@ -2349,6 +2594,24 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = r;
 	    return (uint64_t)regs;
 	}
+	case 290: // eventfd2
+	    regs->rax = (uint64_t)k_eventfd((unsigned int)arg1, (int)arg2);
+	    return (uint64_t)regs;
+	case 284: // eventfd
+	    regs->rax = (uint64_t)k_eventfd((unsigned int)arg1, 0);
+	    return (uint64_t)regs;
+	case 29: // shmget
+	    regs->rax = (uint64_t)sys_shmget((int)arg1, (size_t)arg2, (int)arg3);
+	    return (uint64_t)regs;
+	case 30: // shmat
+	    regs->rax = (uint64_t)sys_shmat((int)arg1, (uintptr_t)arg2, (int)arg3);
+	    return (uint64_t)regs;
+	case 31: // shmctl
+	    regs->rax = (uint64_t)sys_shmctl((int)arg1, (int)arg2, (void*)arg3);
+	    return (uint64_t)regs;
+	case 67: // shmdt
+	    regs->rax = (uint64_t)sys_shmdt((uintptr_t)arg1);
+	    return (uint64_t)regs;
 	case 32: // dup
 	    regs->rax = k_dup((int)arg1);
 	    return (uint64_t)regs;
@@ -2458,6 +2721,15 @@ uint64_t syscall_handler(registers_t* regs) {
         }
 	case 102: case 104: case 107: case 108: // getuid/euid/gid/egid
 	    regs->rax = 0;
+	    return (uint64_t)regs;
+	case 115: // getgroups
+	    regs->rax = 0;
+	    return (uint64_t)regs;
+	case 116: // setgroups
+	    regs->rax = 0;
+	    return (uint64_t)regs;
+	case 124: // getsid
+	    regs->rax = current_process ? current_process->pid : 0;
 	    return (uint64_t)regs;
 	case 105: case 106: case 117: case 118: case 119: case 120: case 122: case 123:
 	    // setuid/setgid/resuid/resgid/fsuid/fsgid: single-uid guest

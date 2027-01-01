@@ -22,6 +22,12 @@ typedef struct vfs_mapping {
 
 struct vfse_pipe;
 
+struct eventfd {
+    uint64_t count;
+    unsigned int flags;
+    int ref_count;
+};
+
 typedef struct vfs_ops {
     int (*read)(struct vfs_node* node, void* buf, size_t size, size_t offset);
     int (*write)(struct vfs_node* node, const void* buf, size_t size, size_t offset);
@@ -66,6 +72,7 @@ typedef struct vfs_file {
     int fd_flags;
     struct vfse_pipe* pipe;
     struct socket* socket;
+    struct eventfd* eventfd;
 } vfs_file_t;
 
 extern vfs_node_t* root_node;

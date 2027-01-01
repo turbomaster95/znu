@@ -227,6 +227,12 @@ static void process_close_files(process_t* proc) {
 
         process_close_pipe(proc->files[i]);
 
+        if (proc->files[i]->eventfd) {
+            struct eventfd* efd = proc->files[i]->eventfd;
+            if (--efd->ref_count <= 0)
+                kfree(efd);
+        }
+
         kfree(proc->files[i]);
         proc->files[i] = NULL;
 

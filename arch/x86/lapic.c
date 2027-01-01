@@ -208,10 +208,13 @@ PERFORM void sleep(uint32_t ms) {
         ticks = 1;
     }
 
+    uint64_t flags;
+    __asm__ volatile("pushfq; pop %0" : "=r"(flags));
     uint64_t target = nifties + ticks;
     while (nifties < target) {
         __asm__ volatile("sti; hlt");
     }
+    __asm__ volatile("push %0; popfq" : : "r"(flags) : "memory", "cc");
 }
 
 void lapic_timer_test(void) {

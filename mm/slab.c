@@ -18,6 +18,14 @@ struct slab_header {
 static struct slab_header* buckets[8];
 static const uint32_t bucket_sizes[] = {16, 32, 64, 128, 256, 512, 1024, 2048};
 
+struct big_alloc {
+    void* ptr;
+    size_t size;
+    struct big_alloc* next;
+};
+
+static struct big_alloc* big_allocs;
+
 void init_slab(void) {
     p_info("slab", "Initializing Slab Allocator...");
     // Starting heap at a safe high-half address
@@ -63,6 +71,14 @@ void* kmalloc(uint64_t size) {
     if (idx == -1) {
         uint64_t pages_needed = (size + PAGE_SIZE - 1) / PAGE_SIZE;
         void* ptr = heap_extend(pages_needed);
+        if (!ptr) return NULL;
+        struct big_alloc* ba = kmalloc(sizeof(struct big_alloc));
+        if (ba) {
+            ba->ptr = ptr;
+            ba->size = size;
+            ba->next = big_allocs;
+            big_allocs = ba;
+        }
         return ptr;
     }
 
@@ -103,6 +119,18 @@ void* kmalloc(uint64_t size) {
 void kfree(void* ptr) {
     if (!ptr) return;
 
+    // Large allocations are tracked in a separate list and use page-aligned pointers.
+    struct big_alloc** link = &big_allocs;
+    while (*link) {
+        if ((*link)->ptr == ptr) {
+            struct big_alloc* ba = *link;
+            *link = ba->next;
+            kfree(ba);
+            return;
+        }
+        link = &(*link)->next;
+    }
+
     // A slab header always sits at the start of a 4KB aligned page
     struct slab_header* slab = (struct slab_header*)((uint64_t)ptr & ~0xFFF);
 
@@ -115,6 +143,10 @@ void kfree(void* ptr) {
 
 size_t get_allocation_size(void* ptr) {
     if (!ptr) return 0;
+
+    for (struct big_alloc* ba = big_allocs; ba; ba = ba->next) {
+        if (ba->ptr == ptr) return ba->size;
+    }
 
     struct slab_header* slab = (struct slab_header*)((uint64_t)ptr & ~0xFFF);
 

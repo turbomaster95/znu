@@ -372,6 +372,9 @@ vfs_file_t* dup_file(vfs_file_t* src) {
         if ((src->flags & 3) == 0) src->pipe->read_refs++;
         else src->pipe->write_refs++;
     }
+    if (src->eventfd) {
+        src->eventfd->ref_count++;
+    }
     return new_file;
 }
 
