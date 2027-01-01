@@ -1,0 +1,12 @@
+#!/bin/sh
+cat >/tmp/fix.xkb <<'KB'
+xkb_keymap "default" {
+  xkb_keycodes  { include "xfree86+aliases(qwerty)" };
+  xkb_types     { include "complete" };
+  xkb_compatibility { include "complete" };
+  xkb_symbols   { include "pc+us+inet(pc105)" };
+  xkb_geometry  { include "pc(pc105)" };
+};
+KB
+/usr/bin/xkbcomp -w 0 /tmp/fix.xkb :0 2>/dev/null
+exec /usr/bin/dwm

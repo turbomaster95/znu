@@ -270,6 +270,14 @@ void tty_init(void) {
 
         vfs_add_child(dev, node);
     }
+
+    /* Aliases for the active console: /dev/tty and /dev/console */
+    {
+        vfs_node_t* node = vfs_create_node("tty", VFS_DEVICE);
+        if (node) { node->ops = &tty_vfs_ops; node->internal_data = &tty_devices[0]; vfs_add_child(dev, node); }
+        node = vfs_create_node("console", VFS_DEVICE);
+        if (node) { node->ops = &tty_vfs_ops; node->internal_data = &tty_devices[0]; vfs_add_child(dev, node); }
+    }
 }
 
 void tty_input_char(int id, char c) {

@@ -1,0 +1,6 @@
+#!/bin/sh
+export PATH=/usr/bin:/bin
+export HOME=/root
+export TERM=xterm-256color
+export SHELL=/bin/sh
+exec /usr/bin/xinit /bin/runx -- /usr/libexec/Xorg :0 -logfile /dev/tty0

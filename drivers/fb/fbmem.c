@@ -63,6 +63,8 @@ static int fbmem_mmap(vfs_node_t* node, uint64_t offset, size_t len, vfs_mapping
 
     lock_screen();
     fb_screen_open();
+    if (info->open_count == 0 && info->screen_base && info->screen_size)
+        memset(info->screen_base, 0, info->screen_size);
     info->open_count++;
     return 0;
 }

@@ -10,6 +10,7 @@
 #include <proc.h>
 #include <fcntl.h>
 #include <timekeeper.h>
+#include <prelude.h>
 
 extern vfs_node_t* dev_root;
 vfs_node_t* ev_root = NULL;

@@ -12,6 +12,7 @@
 struct flanterm_context *ft_ctx = NULL;
 
 extern volatile struct limine_framebuffer_request framebuffer_request;
+extern bool screen_is_locked(void);
 
 static bool terminal_enabled = true;
 
@@ -112,7 +113,7 @@ void terminal_initialize(void) {
 }
 
 void terminal_putchar(char c) {
-    if (!ft_ctx || !terminal_enabled) return;
+    if (!ft_ctx || !terminal_enabled || screen_is_locked()) return;
     if (c == '\n') {
         char r = '\r';
         flanterm_write(ft_ctx, &r, 1);
@@ -121,7 +122,7 @@ void terminal_putchar(char c) {
 }
 
 void terminal_backspace(void) {
-    if (!ft_ctx)
+    if (!ft_ctx || !terminal_enabled || screen_is_locked())
         return;
 
     char bs = '\b';

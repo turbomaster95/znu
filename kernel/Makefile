@@ -29,6 +29,7 @@ obj-y += serial.o
 obj-y += image.o
 obj-y += stack_guard.o
 obj-y += tty.o
+obj-y += pty.o
 obj-y += disk.o
 obj-y += symbols.o
 obj-y += ksyms.o

@@ -5,6 +5,7 @@
 #include <vfs.h>
 #include <kernel/tty.h>
 #include <input.h>
+#include <prelude.h>
 
 #define KB_BUF_SIZE 256
 

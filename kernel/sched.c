@@ -11,6 +11,8 @@
 #include <errno.h>
 #include <socket.h>
 #include <fault.h>
+#include <vfse.h>
+#include <fcntl.h>
 
 extern void force_context_restore(registers_t* regs) NORETURN;
 extern uint64_t next_pid;
@@ -195,6 +197,22 @@ static void update_kernel_stack(process_t* proc) {
         main_cpu_context.kernel_stack = proc->kstack_top;
 }
 
+static void process_close_pipe(vfs_file_t* file) {
+    if (!file || !file->pipe) return;
+    struct vfse_pipe* p = file->pipe;
+    if ((file->flags & 3) == 0) {
+        if (p->read_refs > 0 && --p->read_refs == 0) p->read_closed = true;
+    } else {
+        if (p->write_refs > 0 && --p->write_refs == 0) p->write_closed = true;
+    }
+    semaphore_signal(&p->data_sem);
+    semaphore_signal(&p->space_sem);
+    if (--p->ref_count <= 0) {
+        if (p->buffer) kfree(p->buffer);
+        kfree(p);
+    }
+}
+
 static void process_close_files(process_t* proc) {
     if (!proc)
         return;
@@ -206,6 +224,8 @@ static void process_close_files(process_t* proc) {
         struct socket* sock = proc->files[i]->socket;
         if (sock)
             sock_release(sock);
+
+        process_close_pipe(proc->files[i]);
 
         kfree(proc->files[i]);
         proc->files[i] = NULL;
@@ -502,6 +522,8 @@ static registers_t* exit_current(int code) {
     exiting->state = TASK_ZOMBIE;
 
     zipc_process_exit(exiting);
+
+    process_close_files(exiting);
 
     adopt_children(exiting);
 

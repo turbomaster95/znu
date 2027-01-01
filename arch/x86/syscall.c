@@ -13,6 +13,7 @@
 #include <socket.h>
 #include <kernel/display.h>
 #include <kernel/tty.h>
+#include <kernel/pty.h>
 #include <fault.h>
 #include <elf.h>
 #include <fcntl.h>
@@ -340,6 +341,10 @@ static int k_open(int dirfd, const char* upath, int flags, uint32_t mode) {
         return -EEXIST;
     }
     if (!node) return -ENOENT;
+    if (pty_is_ptmx(node)) {
+        node = pty_open_master();
+        if (!node) return -ENODEV;
+    }
     if ((flags & O_DIRECTORY) && node->type != VFS_DIRECTORY) return -ENOTDIR;
     if ((flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR)) && node->type == VFS_FILE)
         node->size = 0;
@@ -443,6 +448,8 @@ static int k_pipe(int fds[2], int flags) {
     w->pipe = p;
     r->flags = O_RDONLY | (flags & O_NONBLOCK);
     w->flags = O_WRONLY | (flags & O_NONBLOCK);
+    r->fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
+    w->fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
     current_process->files[rfd] = r;
     current_process->files[wfd] = w;
     fds[0] = rfd;
@@ -645,6 +652,8 @@ static short poll_revents(vfs_file_t* f) {
         if (t && t->cooked_head != t->cooked_tail) r |= POLLIN;
         return r;
     }
+    short prv = pty_poll_node(f->node);
+    if (prv) return prv;
     return POLLIN | POLLOUT;
 }
 
@@ -1173,6 +1182,122 @@ long sys_munmap(void* addr, size_t len) {
     return 0;
 }
 
+long sys_mremap(void* old_addr, size_t old_size, size_t new_size, int flags, void* new_addr) {
+    if (!current_process || !old_addr || !old_size || !new_size) return -EINVAL;
+    uintptr_t old_start = PAGE_ALIGN_DOWN((uintptr_t)old_addr);
+    uintptr_t old_end = PAGE_ALIGN_UP((uintptr_t)old_addr + old_size);
+    if (old_end <= old_start || old_end >= ZNU_USER_LIMIT) return -EINVAL;
+    size_t new_len = PAGE_ALIGN_UP(new_size);
+    if (!new_len) return -EINVAL;
+
+    if (!(flags & 1)) { /* no MREMAP_MAYMOVE */
+        if (new_len <= old_end - old_start) {
+            for (uintptr_t p = old_start + new_len; p < old_end; p += 4096)
+                unmap_page(current_process->pml4, p);
+            return (long)old_start;
+        }
+        return -ENOMEM;
+    }
+
+    uintptr_t new_start;
+    if (flags & 2) { /* MREMAP_FIXED */
+        if (!new_addr) return -EINVAL;
+        new_start = PAGE_ALIGN_DOWN((uintptr_t)new_addr);
+    } else {
+        new_start = mmap_bump;
+    }
+    uintptr_t new_end = new_start + new_len;
+    if (new_end <= new_start || new_end >= ZNU_USER_LIMIT) return -ENOMEM;
+
+    if (flags & 2) {
+        for (uintptr_t p = new_start; p < new_end; p += 4096)
+            unmap_page(current_process->pml4, p);
+    }
+
+    uint64_t flags_pte = PTE_PRESENT | PTE_USER | PTE_WRITABLE;
+    if (nx_supported) flags_pte |= PTE_NX;
+    for (uintptr_t p = new_start; p < new_end; p += 4096) {
+        void* phys = palloc_zero();
+        if (!phys) return -ENOMEM;
+        map_page(current_process->pml4, p, (uint64_t)phys, flags_pte);
+    }
+
+    size_t copy_len = old_end - old_start;
+    if (copy_len > new_len) copy_len = new_len;
+    uint8_t tmp[4096];
+    for (size_t off = 0; off < copy_len; off += 4096) {
+        size_t chunk = copy_len - off;
+        if (chunk > 4096) chunk = 4096;
+        if (takein(tmp, (void*)(old_start + off), chunk) < 0) return -EFAULT;
+        uintptr_t phys = vmm_virt_to_phys(current_process->pml4, new_start + off);
+        if (!phys) return -ENOMEM;
+        memcpy((void*)((phys & ~0xFFFULL) + hhdm_offset), tmp, chunk);
+    }
+
+    for (uintptr_t p = old_start; p < old_end; p += 4096)
+        unmap_page(current_process->pml4, p);
+
+    if (!(flags & 2) && new_end > mmap_bump) mmap_bump = new_end;
+    return (long)new_start;
+}
+
+struct znu_statfs {
+    uint64_t f_type;
+    uint64_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    uint32_t f_fsid[2];
+    uint64_t f_namelen;
+    uint64_t f_frsize;
+    uint64_t f_flags;
+    uint64_t f_spare[4];
+};
+
+static long sys_statfs_common(void* ubuf) {
+    if (!ubuf || !user_range_ok(ubuf, sizeof(struct znu_statfs))) return -EFAULT;
+    struct znu_statfs st;
+    memset(&st, 0, sizeof(st));
+    st.f_type = 0xEF53;
+    st.f_bsize = 4096;
+    st.f_blocks = 65536;
+    st.f_bfree = 32768;
+    st.f_bavail = 32768;
+    st.f_files = 65536;
+    st.f_ffree = 32768;
+    st.f_namelen = 255;
+    st.f_frsize = 4096;
+    return takeout(ubuf, &st, sizeof(st)) < 0 ? -EFAULT : 0;
+}
+
+long sys_rt_sigsuspend(const uint64_t* umask, size_t sigsetsize) {
+    if (!current_process) return -ESRCH;
+    if (sigsetsize != 8) return -EINVAL;
+    uint64_t mask = 0;
+    if (umask && takein(&mask, umask, 8) < 0) return -EFAULT;
+    uint64_t old = current_process->blocked_signals;
+    mask &= ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
+    current_process->blocked_signals = mask;
+    uint64_t actionable = current_process->pending_signals & ~mask;
+    if (!actionable) {
+        current_process->sleep_deadline = 0;
+        /* Wait briefly; signal delivery wakes sleeping processes. */
+        extern uint64_t get_timer_ticks(void);
+        current_process->sleep_deadline = get_timer_ticks() + 10;
+        current_process->state = TASK_SLEEPING;
+        current_process->wait_reason = WAIT_SLEEP;
+        current_process->wait_channel = (void*)&current_process->sleep_deadline;
+        sleep(10);
+        if (current_process->wait_channel == (void*)&current_process->sleep_deadline) {
+            current_process->wait_reason = WAIT_SLEEP;
+        }
+    }
+    current_process->blocked_signals = old;
+    return -EINTR;
+}
+
 long sys_fork(registers_t* regs) {
     if (!current_process) return -1;
 
@@ -1279,6 +1404,10 @@ static size_t ioctl_buf_size(unsigned long request) {
     case 0x4600: case 0x4601: return 160; // sizeof(struct fb_var_screeninfo)
     case 0x4602: return 80;   // sizeof(struct fb_fix_screeninfo)
     case 0x4611: return 4; // sizeof(int)
+    case 0x5401: case 0x5402: case 0x5403: case 0x5404: return 60; // termios (Linux ABI)
+    case 0x5413: case 0x5414: return 8; // winsize
+    case 0x541B: return 4; // FIONREAD
+    case 0x5429: return 4; // TIOCGSID
     default: break;
     }
     unsigned dir = (unsigned)(cmd >> 30);
@@ -1295,7 +1424,7 @@ long sys_ioctl(int fd, unsigned long request, void* argp) {
     if (!file || !file->node || !file->node->ops || !file->node->ops->ioctl)
         return -ENOTTY;
 
-    bool by_value = (cmd == 0x4611 || cmd == EVIOCGRAB);
+    bool by_value = (cmd == 0x4611 || cmd == EVIOCGRAB || cmd == 0x540E || cmd == 0x5422);
     size_t sz = ioctl_buf_size(cmd);
     uint8_t kbuf[256] = {0};
     if (sz > sizeof(kbuf)) return -EINVAL;
@@ -1490,6 +1619,127 @@ long sys_zfilt(const void* code_ptr, size_t len, struct zfilt_result* res_ptr) {
     }
     kfree(kbuf);
     return (long)ret;
+}
+
+static long k_select(int nfds, void *readfds, void *writefds, void *exceptfds, struct timeval *timeout) {
+
+            if (!current_process) { return -ESRCH;  }
+            if (nfds < 0 || nfds > MAX_FILES) { return -EINVAL;  }
+
+            /* Restart after being woken from sleep */
+            if (current_process->wait_reason == WAIT_SLEEP &&
+                current_process->wait_channel == (void *)&current_process->sleep_deadline) {
+                current_process->wait_reason = WAIT_NONE;
+                current_process->wait_channel = NULL;
+                current_process->sleep_deadline = 0;
+            }
+
+            extern uint64_t get_timer_ticks(void);
+
+            /* fd_set on x86_64: unsigned long fds_bits[16] = 128 bytes */
+            uint8_t kread[128] = {0}, kwrite[128] = {0}, kexcept[128] = {0};
+            struct timeval ktv = {0, 0};
+            int have_timeout = 0;
+            uint64_t deadline = 0;
+
+            if (readfds && takein(kread, readfds, 128) < 0) { return -EFAULT;  }
+            if (writefds && takein(kwrite, writefds, 128) < 0) { return -EFAULT;  }
+            if (exceptfds && takein(kexcept, exceptfds, 128) < 0) { return -EFAULT;  }
+            if (timeout) {
+                ktv = *timeout;
+                if (ktv.tv_sec < 0 || ktv.tv_usec < 0 || ktv.tv_usec >= 1000000) return -EINVAL;
+                have_timeout = 1;
+                deadline = get_timer_ticks() + (uint64_t)ktv.tv_sec * 1000ULL + (uint64_t)ktv.tv_usec / 1000ULL;
+            }
+
+            int ready = 0;
+            uint8_t rout[128] = {0}, wout[128] = {0}, eout[128] = {0};
+
+            for (int elapsed = 0; ; elapsed++) {
+                ready = 0;
+                memset(rout, 0, sizeof(rout));
+                memset(wout, 0, sizeof(wout));
+                memset(eout, 0, sizeof(eout));
+
+                for (int fd = 0; fd < nfds; fd++) {
+                    if (fd >= MAX_FILES || !current_process->files[fd]) continue;
+                    vfs_file_t *f = current_process->files[fd];
+                    short rev = poll_revents(f);
+
+                    uint64_t *rbits = (uint64_t *)kread;
+                    uint64_t *wbits = (uint64_t *)kwrite;
+                    uint64_t *ebits = (uint64_t *)kexcept;
+                    int word = fd / 64;
+                    uint64_t bit = 1ULL << (fd % 64);
+
+                    if (readfds && (rbits[word] & bit) && (rev & POLLIN)) {
+                        uint64_t *routb = (uint64_t *)rout;
+                        routb[word] |= bit;
+                        ready++;
+                    }
+                    if (writefds && (wbits[word] & bit) && (rev & POLLOUT)) {
+                        uint64_t *woutb = (uint64_t *)wout;
+                        woutb[word] |= bit;
+                        ready++;
+                    }
+                    if (exceptfds && (ebits[word] & bit) && (rev & (POLLERR | POLLHUP))) {
+                        uint64_t *eoutb = (uint64_t *)eout;
+                        eoutb[word] |= bit;
+                        ready++;
+                    }
+                }
+
+                if (ready) break;
+                if (have_timeout && get_timer_ticks() >= deadline) break;
+                if (timeout && ktv.tv_sec == 0 && ktv.tv_usec == 0) break;
+
+                sleep(1);
+            }
+
+            if (readfds && takeout(readfds, rout, 128) < 0) { return -EFAULT;  }
+            if (writefds && takeout(writefds, wout, 128) < 0) { return -EFAULT;  }
+            if (exceptfds && takeout(exceptfds, eout, 128) < 0) { return -EFAULT;  }
+
+            return (long)ready;
+        }
+
+static long k_sendfile(int out_fd, int in_fd, off_t* offset, size_t count) {
+    if (!current_process || out_fd < 0 || out_fd >= MAX_FILES || in_fd < 0 || in_fd >= MAX_FILES)
+        return -EBADF;
+    vfs_file_t* out_file = current_process->files[out_fd];
+    vfs_file_t* in_file = current_process->files[in_fd];
+    if (!out_file || !in_file) return -EBADF;
+    if (out_file->pipe || in_file->pipe) return -EINVAL;
+    if (!(out_file->flags & (O_WRONLY | O_RDWR))) return -EBADF;
+    if (!(in_file->flags & (O_RDONLY | O_RDWR))) return -EBADF;
+    if (!out_file->node || !out_file->node->ops || !out_file->node->ops->write) return -EBADF;
+    if (!in_file->node || !in_file->node->ops || !in_file->node->ops->read) return -EBADF;
+
+    off_t local_offset = 0;
+    if (offset) {
+        if (user_range_ok(offset, sizeof(off_t)) && takein(&local_offset, offset, sizeof(off_t)) < 0)
+            return -EFAULT;
+    } else {
+        local_offset = (off_t)in_file->pos;
+    }
+
+    uint8_t kbuf[UIO_BUFSZ];
+    size_t total = 0;
+    while (total < count) {
+        size_t chunk = count - total;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        long n = in_file->node->ops->read(in_file->node, kbuf, chunk, (size_t)local_offset);
+        if (n <= 0) break;
+        long w = out_file->node->ops->write(out_file->node, kbuf, (size_t)n, out_file->pos);
+        if (w <= 0) break;
+        total += (size_t)w;
+        local_offset += w;
+        out_file->pos += (size_t)w;
+        if (w < n) break;
+    }
+    if (offset) takeout(offset, &local_offset, sizeof(off_t));
+    else in_file->pos = (size_t)local_offset;
+    return total ? (long)total : 0;
 }
 
 uint64_t syscall_handler(registers_t* regs) {
@@ -1847,90 +2097,26 @@ uint64_t syscall_handler(registers_t* regs) {
             regs->rax = (uint64_t)k_poll((struct pollfd*)arg1, (unsigned long)arg2, (int)arg3);
             return (uint64_t)regs;
         case 23: { // select(nfds, readfds, writefds, exceptfds, timeout)
-            int nfds = (int)arg1;
-            void *readfds = (void *)arg2;
-            void *writefds = (void *)arg3;
-            void *exceptfds = (void *)arg4;
-            struct timeval *timeout = (struct timeval *)arg5;
-
-            if (!current_process) { regs->rax = (uint64_t)-ESRCH; return (uint64_t)regs; }
-            if (nfds < 0 || nfds > MAX_FILES) { regs->rax = (uint64_t)-EINVAL; return (uint64_t)regs; }
-
-            /* Restart after being woken from sleep */
-            if (current_process->wait_reason == WAIT_SLEEP &&
-                current_process->wait_channel == (void *)&current_process->sleep_deadline) {
-                current_process->wait_reason = WAIT_NONE;
-                current_process->wait_channel = NULL;
-                current_process->sleep_deadline = 0;
+            struct timeval ktv;
+            struct timeval *ptv = NULL;
+            if (arg5) {
+                if (takein(&ktv, (void*)arg5, sizeof(ktv)) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+                ptv = &ktv;
             }
-
-            extern uint64_t get_timer_ticks(void);
-
-            /* fd_set on x86_64: unsigned long fds_bits[16] = 128 bytes */
-            uint8_t kread[128] = {0}, kwrite[128] = {0}, kexcept[128] = {0};
-            struct timeval ktv = {0, 0};
-            int have_timeout = 0;
-            uint64_t deadline = 0;
-
-            if (readfds && takein(kread, readfds, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
-            if (writefds && takein(kwrite, writefds, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
-            if (exceptfds && takein(kexcept, exceptfds, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
-            if (timeout) {
-                if (takein(&ktv, timeout, sizeof(ktv)) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
-                if (ktv.tv_sec < 0 || ktv.tv_usec < 0 || ktv.tv_usec >= 1000000) { regs->rax = (uint64_t)-EINVAL; return (uint64_t)regs; }
-                have_timeout = 1;
-                deadline = get_timer_ticks() + (uint64_t)ktv.tv_sec * 1000ULL + (uint64_t)ktv.tv_usec / 1000ULL;
+            regs->rax = (uint64_t)k_select((int)arg1, (void*)arg2, (void*)arg3, (void*)arg4, ptv);
+            return (uint64_t)regs;
+        }
+        case 270: { // pselect6(nfds, readfds, writefds, exceptfds, timeout, sigmask)
+            struct timeval ktv;
+            struct timeval *ptv = NULL;
+            if (arg5) {
+                int64_t kts[2];
+                if (takein(kts, (void*)arg5, sizeof(kts)) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
+                ktv.tv_sec = kts[0];
+                ktv.tv_usec = kts[1] / 1000;
+                ptv = &ktv;
             }
-
-            int ready = 0;
-            uint8_t rout[128] = {0}, wout[128] = {0}, eout[128] = {0};
-
-            for (int elapsed = 0; ; elapsed++) {
-                ready = 0;
-                memset(rout, 0, sizeof(rout));
-                memset(wout, 0, sizeof(wout));
-                memset(eout, 0, sizeof(eout));
-
-                for (int fd = 0; fd < nfds; fd++) {
-                    if (fd >= MAX_FILES || !current_process->files[fd]) continue;
-                    vfs_file_t *f = current_process->files[fd];
-                    short rev = poll_revents(f);
-
-                    uint64_t *rbits = (uint64_t *)kread;
-                    uint64_t *wbits = (uint64_t *)kwrite;
-                    uint64_t *ebits = (uint64_t *)kexcept;
-                    int word = fd / 64;
-                    uint64_t bit = 1ULL << (fd % 64);
-
-                    if (readfds && (rbits[word] & bit) && (rev & POLLIN)) {
-                        uint64_t *routb = (uint64_t *)rout;
-                        routb[word] |= bit;
-                        ready++;
-                    }
-                    if (writefds && (wbits[word] & bit) && (rev & POLLOUT)) {
-                        uint64_t *woutb = (uint64_t *)wout;
-                        woutb[word] |= bit;
-                        ready++;
-                    }
-                    if (exceptfds && (ebits[word] & bit) && (rev & (POLLERR | POLLHUP))) {
-                        uint64_t *eoutb = (uint64_t *)eout;
-                        eoutb[word] |= bit;
-                        ready++;
-                    }
-                }
-
-                if (ready) break;
-                if (have_timeout && get_timer_ticks() >= deadline) break;
-                if (timeout && ktv.tv_sec == 0 && ktv.tv_usec == 0) break;
-
-                sleep(1);
-            }
-
-            if (readfds && takeout(readfds, rout, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
-            if (writefds && takeout(writefds, wout, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
-            if (exceptfds && takeout(exceptfds, eout, 128) < 0) { regs->rax = (uint64_t)-EFAULT; return (uint64_t)regs; }
-
-            regs->rax = (uint64_t)ready;
+            regs->rax = (uint64_t)k_select((int)arg1, (void*)arg2, (void*)arg3, (void*)arg4, ptv);
             return (uint64_t)regs;
         }
         case 271: // ppoll
@@ -2232,6 +2418,26 @@ uint64_t syscall_handler(registers_t* regs) {
 	    regs->rax = (uint64_t)sys_munmap((void*)arg1, (size_t)arg2);
 	    return (uint64_t)regs;
 
+	case 25: // mremap
+	    regs->rax = (uint64_t)sys_mremap((void*)arg1, (size_t)arg2, (size_t)arg3, (int)arg4, (void*)arg5);
+	    return (uint64_t)regs;
+
+	case 130: // rt_sigsuspend
+	    regs->rax = (uint64_t)sys_rt_sigsuspend((const uint64_t*)arg1, (size_t)arg2);
+	    return (uint64_t)regs;
+
+	case 137: // statfs
+	    regs->rax = (uint64_t)sys_statfs_common((void*)arg1);
+	    return (uint64_t)regs;
+
+	case 138: // fstatfs
+	    regs->rax = (uint64_t)sys_statfs_common((void*)arg2);
+	    return (uint64_t)regs;
+
+	case 221: // fadvise64
+	    regs->rax = 0;
+	    return (uint64_t)regs;
+
 	case 63: { // uname
             char uts[390];
             memset(uts, 0, sizeof(uts));
@@ -2447,9 +2653,10 @@ uint64_t syscall_handler(registers_t* regs) {
         case 229: // clone3 / other (stub)
             regs->rax = 0;
             return (uint64_t)regs;
-        case 40: // fcntl (stub)
-            regs->rax = 0;
+        case 40: { // sendfile(out_fd, in_fd, offset, count)
+            regs->rax = (uint64_t)k_sendfile((int)arg1, (int)arg2, (off_t*)arg3, (size_t)arg4);
             return (uint64_t)regs;
+        }
         case 54: { // setsockopt
             regs->rax = (uint64_t)sys_sock_setsockopt((int)arg1, (int)arg2, (int)arg3, (const void*)arg4, (unsigned int)arg5);
             return (uint64_t)regs;
@@ -2478,56 +2685,9 @@ uint64_t syscall_handler(registers_t* regs) {
         case 331: // io_pgetevents (stub)
             regs->rax = 0;
             return (uint64_t)regs;
-        case 287: { // sendfile(out_fd, in_fd, *offset, count)
-            int out_fd = (int)arg1;
-            int in_fd = (int)arg2;
-            off_t* offset = (off_t*)arg3;
-            size_t count = (size_t)arg4;
-            if (!current_process || out_fd < 0 || out_fd >= MAX_FILES || in_fd < 0 || in_fd >= MAX_FILES) {
-                regs->rax = (uint64_t)-EBADF;
-                return (uint64_t)regs;
-            }
-            vfs_file_t* out_file = current_process->files[out_fd];
-            vfs_file_t* in_file = current_process->files[in_fd];
-            if (!out_file || !in_file) {
-                regs->rax = (uint64_t)-EBADF;
-                return (uint64_t)regs;
-            }
-            if (!(out_file->flags & O_WRONLY) && !(out_file->flags & O_RDWR)) {
-                regs->rax = (uint64_t)-EBADF;
-                return (uint64_t)regs;
-            }
-            if (!(in_file->flags & O_RDONLY) && !(in_file->flags & O_RDWR)) {
-                regs->rax = (uint64_t)-EBADF;
-                return (uint64_t)regs;
-            }
-            if (!out_file->node || !out_file->node->ops || !out_file->node->ops->write) {
-                regs->rax = (uint64_t)-EBADF;
-                return (uint64_t)regs;
-            }
-            if (!in_file->node || !in_file->node->ops || !in_file->node->ops->read) {
-                regs->rax = (uint64_t)-EBADF;
-                return (uint64_t)regs;
-            }
-
-            uint8_t kbuf[UIO_BUFSZ];
-            size_t total = 0;
-            off_t local_offset = offset ? *offset : 0;
-            while (total < count) {
-                size_t chunk = count - total;
-                if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
-                long n = in_file->node->ops->read(in_file->node, kbuf, chunk, local_offset);
-                if (n <= 0) break;
-                long w = out_file->node->ops->write(out_file->node, kbuf, (size_t)n, out_file->pos);
-                if (w < 0) break;
-                total += (size_t)w;
-                local_offset += w;
-                out_file->pos += (size_t)w;
-            }
-            if (offset) *offset = local_offset;
-            regs->rax = total ? (uint64_t)total : (uint64_t)-EIO;
+        case 287: // timerfd_gettime (unsupported)
+            regs->rax = (uint64_t)-ENOSYS;
             return (uint64_t)regs;
-        }
         case 101: { // ptrace(request, pid, addr, data)
             long request = (long)arg1;
             pid_t pid = (pid_t)arg2;

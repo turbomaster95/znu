@@ -7,6 +7,7 @@
 #include <page.h>
 #include <kernel/display.h>
 #include <fb.h>
+#include <kernel/pty.h>
 extern void fbdev_init(void);
 #include <errno.h>
 
@@ -95,4 +96,6 @@ void devfs_init(void) {
         vfs_node_t* card0 = vfs_create_node("card0", VFS_DEVICE);
         if (card0) { card0->ops = &devfs_null_ops; vfs_add_child(dri_dir, card0); }
     }
+
+    pty_init();
 }
