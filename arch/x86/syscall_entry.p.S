@@ -5,14 +5,19 @@ default rel
 global syscall_entry
 extern syscall_handler
 extern scheduler_dispatch
+extern main_cpu_context
 
 syscall_entry:
-    swapgs
-    mov [gs:8], rsp
-    mov rsp, [gs:0]
+    ; Do NOT depend on swapgs/IA32_KERNEL_GS_BASE here: under KVM the
+    ; MSR_KERNEL_GS_BASE MSR is not reliably restored across vmentry, so
+    ; GS can be 0 at syscall entry and [gs:8] would store to linear 0x8.
+    ; main_cpu_context is a single global (this kernel is CPU-local), so
+    ; absolute addressing works identically on real hardware and under KVM.
+    mov [main_cpu_context + 8], rsp   ; save user RSP into user_stack_scratch
+    mov rsp, [main_cpu_context]       ; load kernel stack from kernel_stack
 
     push qword 0x1B         ; ss (User Data Segment)
-    push qword [gs:8]       ; rsp (Original User RSP)
+    push qword [main_cpu_context + 8]   ; rsp (Original User RSP)
     push r11                ; rflags (sysret caches user flags in r11)
     push qword 0x23         ; cs (User Code Segment)
     push rcx                ; rip (sysret caches user instruction pointer in rcx)
@@ -101,7 +106,7 @@ syscall_entry:
     extern current_process
     mov rdi, [current_process] 
     mov rsi, [rdi + OFFSET_KSTACK_TOP]
-    mov [gs:0], rsi            
+    mov [main_cpu_context], rsi          ; kernel_stack = kstack_top
 
     jmp .return_to_user
 

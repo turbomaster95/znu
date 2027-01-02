@@ -38,6 +38,108 @@ typedef struct {
 #define PF_W           2
 #define PF_R           4
 
+/* ELF64 dynamic entry. */
+typedef struct {
+    int64_t d_tag;
+    union {
+        uint64_t d_val;
+        uint64_t d_ptr;
+    } d_un;
+} Dyn;
+
+#define DT_NULL            0
+#define DT_INIT_ARRAY     25
+#define DT_INIT_ARRAYSZ   27
+#define DT_PREINIT_ARRAY  32
+#define DT_PREINIT_ARRAYSZ 33
+
+typedef struct {
+    uint64_t init_array;       /* virtual address of DT_INIT_ARRAY */
+    uint64_t init_array_sz;    /* byte size of DT_INIT_ARRAYSZ */
+    uint64_t preinit_array;    /* virtual address of DT_PREINIT_ARRAY */
+    uint64_t preinit_array_sz; /* byte size of DT_PREINIT_ARRAYSZ */
+    int      has_dynamic;      /* PT_DYNAMIC was found and parsed */
+} dynamic_info_t;
+
+/* Translate a virtual address from the loaded image back into a pointer
+ * into elfd's own `data` buffer. NULL if not backed by a mapped segment. */
+static uint8_t *vaddr_to_file(const uint8_t *data, uint64_t size, Ehdr *eh,
+                              Phdr *ph, uint64_t bias, uint64_t vaddr)
+{
+    int i;
+    for (i = 0; i < eh->e_phnum; i++) {
+        Phdr *p = (Phdr *)((uint8_t *)ph + (uint64_t)i * eh->e_phentsize);
+        if (p->p_type != PT_LOAD) continue;
+        uint64_t seg_vaddr = bias + p->p_vaddr;
+        if (vaddr < seg_vaddr || vaddr >= seg_vaddr + p->p_memsz)
+            continue;
+        if (p->p_offset + p->p_filesz > size)
+            return NULL;
+        /* Only the file-backed portion is readable in elfd's buffer. */
+        if (vaddr >= seg_vaddr + p->p_filesz)
+            return NULL;
+        return (uint8_t *)data + p->p_offset + (vaddr - seg_vaddr);
+    }
+    return NULL;
+}
+
+static int parse_dynamic(const uint8_t *data, uint64_t size, Ehdr *eh,
+                         Phdr *ph, uint64_t bias, dynamic_info_t *dyn)
+{
+    memset(dyn, 0, sizeof(*dyn));
+
+    int i;
+    for (i = 0; i < eh->e_phnum; i++) {
+        Phdr *p = (Phdr *)((uint8_t *)ph + (uint64_t)i * eh->e_phentsize);
+        if (p->p_type != PT_DYNAMIC) continue;
+        if (p->p_offset + p->p_filesz > size) return -1;
+        uint8_t *dynv = (uint8_t *)data + p->p_offset;
+        uint64_t n = p->p_filesz / sizeof(Dyn);
+        if (n == 0 || n > size / sizeof(Dyn)) return -1;
+
+        for (uint64_t j = 0; j < n; j++) {
+            Dyn *d = (Dyn *)(dynv + j * sizeof(Dyn));
+            if (d->d_tag == DT_NULL) break;
+            switch (d->d_tag) {
+            case DT_INIT_ARRAY:
+                dyn->init_array = d->d_un.d_ptr;
+                break;
+            case DT_INIT_ARRAYSZ:
+                dyn->init_array_sz = d->d_un.d_val;
+                break;
+            case DT_PREINIT_ARRAY:
+                dyn->preinit_array = d->d_un.d_ptr;
+                break;
+            case DT_PREINIT_ARRAYSZ:
+                dyn->preinit_array_sz = d->d_un.d_val;
+                break;
+            }
+        }
+        dyn->has_dynamic = 1;
+        return 0;
+    }
+    return 0; /* no dynamic section is not an error (static PIE) */
+}
+
+static int validate_init_array(const uint8_t *data, uint64_t size, Ehdr *eh,
+                               Phdr *ph, uint64_t bias, uint64_t arr,
+                               uint64_t arr_sz)
+{
+    if (!arr || !arr_sz) return 0;
+    uint64_t n = arr_sz / sizeof(uint64_t);
+    if (n == 0 || n > 4096) return -1; /* absurd size -> corrupt */
+    for (uint64_t i = 0; i < n; i++) {
+        uint8_t *ent = vaddr_to_file(data, size, eh, ph, bias, arr + i * 8);
+        if (!ent) return -1; /* entry not backed by mapped image */
+        uint64_t func = *(uint64_t *)ent;
+        if (func) {
+            uint8_t *f = vaddr_to_file(data, size, eh, ph, bias, func);
+            if (!f) return -1; /* init func outside mapped image */
+        }
+    }
+    return 0;
+}
+
 #define STACK_BASE  0x00007ffff0000000ULL
 #define STACK_PAGES 256
 #define STACK_TOP   (STACK_BASE + ((uint64_t)STACK_PAGES << 12))
@@ -343,6 +445,22 @@ int elfd_load_elf(const char *path, char **argv, char **envp,
     int mr = map_image(h, data, size, eh, bias, !interp[0], &info);
     if (mr < 0) { ret = mr; goto fail; }
 
+    dynamic_info_t dinfo;
+    if (parse_dynamic(data, size, eh, ph, bias, &dinfo) < 0) {
+        printf("elfd: corrupt dynamic section in %s\n", path);
+        ret = -ENOEXEC;
+        goto fail;
+    }
+    if (dinfo.has_dynamic &&
+        (validate_init_array(data, size, eh, ph, bias,
+                             dinfo.init_array, dinfo.init_array_sz) < 0 ||
+         validate_init_array(data, size, eh, ph, bias,
+                             dinfo.preinit_array, dinfo.preinit_array_sz) < 0)) {
+        printf("elfd: corrupt init array in %s\n", path);
+        ret = -ENOEXEC;
+        goto fail;
+    }
+
     uint64_t phdr_addr = bias + eh->e_phoff;
     for (int i = 0; i < eh->e_phnum; i++) {
         Phdr *p = (Phdr *)((uint8_t *)ph + (uint64_t)i * eh->e_phentsize);
@@ -397,6 +515,22 @@ int elfd_load_elf(const char *path, char **argv, char **envp,
         image_info_t iinfo;
         int ir = map_image(h, idata, isize, ieh, ibias, 0, &iinfo);
         if (ir < 0) { ret = ir; goto fail; }
+
+        dynamic_info_t idinfo;
+        if (parse_dynamic(idata, isize, ieh, iph, ibias, &idinfo) < 0) {
+            printf("elfd: corrupt dynamic section in interpreter %s\n", interp);
+            ret = -ENOEXEC;
+            goto fail;
+        }
+        if (idinfo.has_dynamic &&
+            (validate_init_array(idata, isize, ieh, iph, ibias,
+                                 idinfo.init_array, idinfo.init_array_sz) < 0 ||
+             validate_init_array(idata, isize, ieh, iph, ibias,
+                                 idinfo.preinit_array, idinfo.preinit_array_sz) < 0)) {
+            printf("elfd: corrupt init array in interpreter %s\n", interp);
+            ret = -ENOEXEC;
+            goto fail;
+        }
         at_base = ibias;
         start_entry = ibias + ieh->e_entry;
     } else {

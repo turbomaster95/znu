@@ -17,6 +17,7 @@
 !.vscode/
 .vscode/compile_commands.json
 !subb.json
+.tools
 *.ccb
 *.rtm
 *.ro

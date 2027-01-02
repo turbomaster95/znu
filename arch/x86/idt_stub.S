@@ -67,6 +67,10 @@ isr_stub:
 
     ; Save Segment Registers (64-bit push to maintain 16-byte stack alignment)
     xor rax, rax
+    mov ax, gs
+    push rax
+    mov ax, fs
+    push rax
     mov ax, ds
     push rax
     mov ax, es
@@ -91,6 +95,10 @@ isr_stub:
     mov es, ax
     pop rax
     mov ds, ax
+    pop rax
+    mov fs, ax
+    pop rax
+    mov gs, ax
 
     popaq
 

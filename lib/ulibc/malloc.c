@@ -16,6 +16,18 @@ void* malloc(size_t size) {
     size_t total = ALIGN16(sizeof(malloc_hdr) + size);
     uintptr_t current_brk;
     __asm__ volatile ("syscall" : "=a"(current_brk) : "a"(12), "D"(0) : "rcx", "r11", "memory");
+
+    // If brk(0) returns 0, the process heap hasn't been initialized
+    // (brk_start was never set). Try to establish an initial break to
+    // avoid a NULL pointer dereference below.
+    if (current_brk == 0) {
+        uintptr_t initial_brk = 0x10000000ULL;  // 256MB, stays clear of NULL page
+        __asm__ volatile ("syscall" : "=a"(current_brk) : "a"(12), "D"(initial_brk)
+                          : "rcx", "r11", "memory");
+        if (current_brk == (uintptr_t)-1 || current_brk == 0)
+            return NULL;
+    }
+
     uintptr_t next_brk = current_brk + total;
     uintptr_t ret;
     __asm__ volatile ("syscall" : "=a"(ret) : "a"(12), "D"(next_brk) : "rcx", "r11", "memory");

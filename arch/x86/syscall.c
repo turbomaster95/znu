@@ -68,10 +68,15 @@ void x86_64_gs_init(uintptr_t kernel_stack_top) {
     main_cpu_context.kernel_stack = kernel_stack_top;
     main_cpu_context.user_stack_scratch = 0;
 
-    uintptr_t addr = (uintptr_t)&main_cpu_context;
+    uintptr_t kaddr = (uintptr_t)&main_cpu_context;
 
-    wrmsr(MSR_GS_BASE, (uint32_t)addr, (uint32_t)(addr >> 32));
-    wrmsr(MSR_KERNEL_GS_BASE, (uint32_t)addr, (uint32_t)(addr >> 32)); 
+    /* IA32_KERNEL_GS_BASE: kernel per-CPU context. swapgs on syscall entry
+       loads this into GS so [gs:0]/[gs:8] address the kernel context. */
+    wrmsr(MSR_KERNEL_GS_BASE, (uint32_t)kaddr, (uint32_t)(kaddr >> 32));
+    /* IA32_GS_BASE: user TLS. No user TLS page exists at init time, so keep
+       GS invalid in user mode; any use faults cleanly instead of leaking
+       kernel memory or silently aliasing the kernel context. */
+    wrmsr(MSR_GS_BASE, 0, 0);
 
 }
 
@@ -1139,20 +1144,33 @@ long sys_spawn(const char* path, char** argv, char** envp, registers_t* regs) {
 
 long sys_brk(void* addr) {
     if (!current_process) return -ESRCH;
+    debugln("BRK pid=%d req=%p old=%p start=%p", current_process->pid, addr,
+            (void*)current_process->brk, (void*)current_process->brk_start);
     if (!addr) return (long)current_process->brk;
 
     uintptr_t new_brk = (uintptr_t)addr;
-    if (new_brk < current_process->brk_start) return -EINVAL;
+    if (new_brk < current_process->brk_start) {
+        debugln("BRK below start, returning old=%p", (void*)current_process->brk);
+        return (long)current_process->brk;
+    }
 
     if (new_brk > current_process->brk) {
         uintptr_t start = PAGE_ALIGN_UP(current_process->brk);
         uintptr_t end = PAGE_ALIGN_UP(new_brk);
         for (uintptr_t p = start; p < end; p += 4096) {
             void* phys = palloc_zero();
-            map_page(current_process->pml4, p, (uint64_t)phys, PTE_PRESENT | PTE_WRITABLE | PTE_USER);
+            if (!phys) {
+                debugln("BRK alloc fail at %p", (void*)p);
+                return (long)current_process->brk;
+            }
+            map_page(current_process->pml4, p, (uint64_t)phys,
+                     PTE_PRESENT | PTE_WRITABLE | PTE_USER);
         }
+        current_process->brk = new_brk;
+    } else {
+        current_process->brk = new_brk;
     }
-    current_process->brk = new_brk;
+    debugln("BRK -> %p", (void*)current_process->brk);
     return (long)current_process->brk;
 }
 

@@ -67,6 +67,202 @@ void register_interrupt_handler(uint8_t n, isr_t handler, const char* name) {
      p_debug("idt", "Registered handler for %s", name);
 }
 
+static const char *exception_name(uint8_t v) {
+    static const char *names[32] = {
+        [0]  = "#DE  Divide Error",
+        [1]  = "#DB  Debug",
+        [2]  = "NMI  Non-Maskable Interrupt",
+        [3]  = "#BP  Breakpoint",
+        [4]  = "#OF  Overflow",
+        [5]  = "#BR  Bound Range",
+        [6]  = "#UD  Invalid Opcode",
+        [7]  = "#NM  Device Not Available",
+        [8]  = "#DF  Double Fault",
+        [9]  = "#old (Coprocessor Overrun)",
+        [10] = "#TS  Invalid TSS",
+        [11] = "#NP  Segment Not Present",
+        [12] = "#SS  Stack-Segment Fault",
+        [13] = "#GP  General Protection",
+        [14] = "#PF  Page Fault",
+        [16] = "#MF  x87 FP",
+        [17] = "#AC  Alignment Check",
+        [18] = "#MC  Machine Check",
+        [19] = "#XM  SIMD FP",
+        [20] = "#VE  Virtualization",
+        [29] = "#CP  Control-Protection",
+    };
+    return (v < 32 && names[v]) ? names[v] : "???  Unknown";
+}
+
+static void decode_error_code(uint8_t vec, uint64_t code) {
+    if (vec == 14) { /* #PF */
+        debugln("  #PF error bits:");
+        debugln("    bit0 %s (P=0 → not present, P=1 → protection)",
+                code & 1 ? "P=1 protection" : "P=0 not present");
+        debugln("    bit1 %s", code & 2 ? "write" : "read");
+        debugln("    bit2 %s", code & 4 ? "user" : "supervisor");
+        debugln("    bit3 %s", code & 8 ? "reserved-page-table" : "none");
+        debugln("    bit4 %s", code & 0x10 ? "instruction fetch" : "data access");
+        debugln("    bit5 %s", code & 0x20 ? "GDT/LDT" : "page table");
+        debugln("    bit6 %s", code & 0x40 ? "shadow-stack" : "none");
+    } else if (vec == 6 || vec == 10 || vec == 11 || vec == 12 || vec == 13) {
+        debugln("  error code = selector: present=%s type=%s RPL=%u",
+                (code & 0x5) ? "yes" : "no",
+                (code & 0x4) ? "data" : "code",
+                (code & 0x3));
+    } else if (vec == 17) {
+        debugln("  AC error: bit0=%s bit1=%s bit2=%s",
+                (code & 1) ? "segment" : "stack",
+                (code & 2) ? "data" : "instruction",
+                (code & 4) ? "GDT/LDT" : "page table");
+    } else if (code) {
+        debugln("  error code: 0x%llx", (unsigned long long)code);
+    }
+}
+
+static void dump_stack_bytes(uint64_t rsp, size_t size) {
+    debugln("  Stack dump (%zu bytes from RSP 0x%llx):",
+            size, (unsigned long long)rsp);
+    const uint8_t *p = (const uint8_t *)rsp;
+    for (size_t off = 0; off < size; off += 16) {
+        debugln("    %04llx:", (unsigned long long)(rsp + off));
+        for (size_t i = 0; i < 16; i += 8) {
+            uint64_t word;
+            __builtin_memcpy(&word, p + off + i, 8);
+            debugln("      %016llx", (unsigned long long)word);
+        }
+    }
+}
+
+static void kernel_panic_dump(uint8_t vec, registers_t *regs) {
+    uint64_t cr0, cr2, cr3, cr4;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+
+    debugln("");
+    debugln("╔══════════════════════════════════════════════════════════╗");
+    debugln("║         KERNEL PANIC  —  CPU %d  —  tick %llu            ║", get_cpu_id(), (unsigned long long)timer_ticks);
+    debugln("╚══════════════════════════════════════════════════════════╝");
+    debugln("");
+
+    debugln("  Exception : %s (vector %u)", exception_name(vec), (unsigned)vec);
+    debugln("  RIP       : 0x%llx", (unsigned long long)regs->rip);
+    debugln("  CS        : 0x%04llx  (%s)",
+            (unsigned long long)regs->cs,
+            (regs->cs & 3) == 3 ? "user" : "kernel");
+    decode_error_code(vec, regs->err_code);
+
+    debugln("");
+    debugln("  CR0       : 0x%llx", (unsigned long long)cr0);
+    debugln("  CR2       : 0x%llx", (unsigned long long)cr2);
+    debugln("  CR3       : 0x%llx", (unsigned long long)cr3);
+    debugln("  CR4       : 0x%llx  (SMEP=%d SMAP=%d)",
+            (unsigned long long)cr4,
+            (cr4 >> 23) & 1, (cr4 >> 20) & 1);
+
+    debugln("");
+    debugln("  Registers:");
+    debugln("    RAX  = 0x%llx   RBX  = 0x%llx",
+            (unsigned long long)regs->rax, (unsigned long long)regs->rbx);
+    debugln("    RCX  = 0x%llx   RDX  = 0x%llx",
+            (unsigned long long)regs->rcx, (unsigned long long)regs->rdx);
+    debugln("    RSI  = 0x%llx   RDI  = 0x%llx",
+            (unsigned long long)regs->rsi, (unsigned long long)regs->rdi);
+    debugln("    RBP  = 0x%llx   RSP  = 0x%llx",
+            (unsigned long long)regs->rbp, (unsigned long long)regs->rsp);
+    debugln("    R8   = 0x%llx   R9   = 0x%llx",
+            (unsigned long long)regs->r8,  (unsigned long long)regs->r9);
+    debugln("    R10  = 0x%llx   R11  = 0x%llx",
+            (unsigned long long)regs->r10, (unsigned long long)regs->r11);
+    debugln("    R12  = 0x%llx   R13  = 0x%llx",
+            (unsigned long long)regs->r12, (unsigned long long)regs->r13);
+    debugln("    R14  = 0x%llx   R15  = 0x%llx",
+            (unsigned long long)regs->r14, (unsigned long long)regs->r15);
+    debugln("    RFLAGS = 0x%llx  (IF=%d TF=%d IOPL=%u)",
+            (unsigned long long)regs->rflags,
+            (regs->rflags >> 9) & 1,
+            (regs->rflags >> 8) & 1,
+            (regs->rflags >> 12) & 3);
+    debugln("    SS     = 0x%04llx   DS   = 0x%04llx",
+            (unsigned long long)regs->ss, (unsigned long long)regs->ds);
+    debugln("    ES     = 0x%04llx   FS   = 0x%04llx",
+            (unsigned long long)regs->es, (unsigned long long)regs->fs);
+    debugln("    GS     = 0x%04llx",
+            (unsigned long long)regs->gs);
+    debugln("");
+    if (current_process) {
+        debugln("  Process   : pid=%lu name=\"%s\" state=%d",
+                (unsigned long)current_process->pid,
+                current_process->name,
+                (int)current_process->state);
+        debugln("              stack: min=0x%llx top=0x%llx",
+                (unsigned long long)current_process->stack_min,
+                (unsigned long long)current_process->stack_top);
+        debugln("              pml4 = 0x%llx",
+                (unsigned long long)current_process->pml4);
+    } else {
+        debugln("  Process   : <none> (idle or pre-scheduler)");
+    }
+
+    if (regs->rip >= 0xFFFF800000000000ULL &&
+        regs->rip <  0xFFFFFFFFFFFFFFFFULL) {
+        const uint8_t *ip = (const uint8_t *)regs->rip;
+        debugln("");
+        debugln("  Opcode @ RIP:");
+        debugln("    %02x %02x %02x %02x %02x %02x %02x %02x",
+                ip[0], ip[1], ip[2], ip[3],
+                ip[4], ip[5], ip[6], ip[7]);
+        debugln("    %02x %02x %02x %02x %02x %02x %02x %02x",
+                ip[8], ip[9], ip[10], ip[11],
+                ip[12], ip[13], ip[14], ip[15]);
+    }
+
+    debugln("");
+    if (regs->rbp >= 0xFFFF800000000000ULL) {
+        debugln("  Stack trace:");
+        print_stacktrace((uint64_t *)regs->rbp, 32);
+    } else {
+        debugln("  Stack trace: RBP=0x%llx not in kernel range — skipped",
+                (unsigned long long)regs->rbp);
+    }
+
+    debugln("");
+    if (regs->rsp >= 0xFFFF800000000000ULL) {
+        dump_stack_bytes(regs->rsp, 512);
+    } else {
+        debugln("  Stack dump: RSP=0x%llx not in kernel range — skipped",
+                (unsigned long long)regs->rsp);
+    }
+
+    debugln("");
+    debugln("  System halted. CPU %d.", get_cpu_id());
+    debugln("");
+}
+
+static void double_fault_minimal(registers_t *regs) {
+    // one byt per cpu so we know who died
+    serial_putchar('D');
+    serial_putchar(get_cpu_id() + '0');
+
+    if (regs->rsp >= 0xFFFF800000000000ULL) {
+        uint64_t cr2, cr3;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+        debugln("");
+        debugln("  DOUBLE FAULT  CPU %d", get_cpu_id());
+        debugln("  RIP=0x%llx RSP=0x%llx CR2=0x%llx CR3=0x%llx",
+                (unsigned long long)regs->rip,
+                (unsigned long long)regs->rsp,
+                (unsigned long long)cr2,
+                (unsigned long long)cr3);
+    }
+
+    __asm__ volatile("cli");
+    for (;;) __asm__ volatile("hlt");
+}
+
 registers_t* k_exception_handler(registers_t *regs) {
     uint8_t int_no = regs->int_no;
 
@@ -117,30 +313,13 @@ registers_t* k_exception_handler(registers_t *regs) {
             return do_exit_fault(sig);
         }
 
-        lapic_broadcast_panic_nmi();
-        debugln("\n--- CRITICAL CPU EXCEPTION at CPU %d : %d ---",
-                get_cpu_id(), (int)int_no);
-        debugln("Error Code: 0x%x | RIP: %p | RSP: %p",
-                (unsigned)regs->err_code, (void*)regs->rip, (void*)regs->rsp);
-        debugln("RAX: %p", (void*)regs->rax);
-
-        if (int_no == 14) {
-            uint64_t cr2;
-            __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-            debugln("Faulting Address: %p", (void*)cr2);
-
-            if (regs->rip >= 0xFFFF800000000000ULL &&
-                regs->rip <  0xFFFFFFFFFFFFFFFFULL) {
-                uint8_t *instruction = (uint8_t*)regs->rip;
-                debugln("Opcode at RIP: %02x %02x %02x %02x",
-                        instruction[0], instruction[1],
-                        instruction[2], instruction[3]);
-            } else {
-                debugln("RIP is invalid, cannot read opcode");
-            }
+	if (int_no == 8) {
+    	    double_fault_minimal(regs);
+            UNREACHABLE();
         }
 
-        print_stacktrace((uint64_t*)regs->rbp, 20);
+        lapic_broadcast_panic_nmi();
+	kernel_panic_dump(int_no, regs);
 
         __asm__ volatile("cli");
         while (1) {
